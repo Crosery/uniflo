@@ -328,7 +328,7 @@ impl MessageBus {
                         })
                 })
                 .collect();
-            matches.sort_by(|a, b| b.1.connected_at.cmp(&a.1.connected_at));
+            matches.sort_by_key(|a| std::cmp::Reverse(a.1.connected_at));
             return matches.first().map(|(k, wd)| ((*k).clone(), (*wd).clone()));
         }
         let prefix_matches: Vec<(&String, &ActiveWatchdog)> = info

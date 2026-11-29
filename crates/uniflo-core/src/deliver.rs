@@ -269,7 +269,7 @@ pub fn list_peers(
             )
         })
         .collect();
-    turn0_peers.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.updated_at.cmp(&a.1.updated_at)));
+    turn0_peers.sort_by_key(|a| (a.0, std::cmp::Reverse(a.1.updated_at)));
 
     let mut peers: Vec<PeerInfo> = turn0_peers.into_iter().map(|(_, p)| p).collect();
     for s in rows {
