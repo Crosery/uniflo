@@ -8,7 +8,7 @@
 
 [开发者站](https://crosery.github.io/uniflo/) · [快速开始](#快速开始) · [网页控制台](docs/console.md) · [网关 API](docs/api.md) · [Rust SDK](docs/sdk.md) · [Agent 接入](docs/agents.md) · [llms.txt](https://crosery.github.io/uniflo/llms.txt)
 
-[0.2.13 发布说明](docs/releases/v0.2.13.md)：跨 Agent 实时通信收敛为单一的零 input 原生后台看门狗机制（支持 7 家全自动原生扩展/插件/`asyncRewake` 与 Antigravity 后台 `wait --once`），彻底移除 Herdr/tmux 终端注入、无头续跑与同步拉取 Hook；`/demo` 新增跨 Agent 专属收发卡片、对方身份胶囊与两侧一键双向互跳。
+[0.2.14 发布说明](docs/releases/v0.2.14.md)：彻底修复 `/demo` 多标签页 HTTP/1.1 连接池耗尽导致的加载卡死（默认切 WebSocket + 多标签页共享单条消息流 + 启动自检让路首屏 + `AbortController` 秒切顶栏），并将跨 Agent 消息改版为紧凑双行摘要卡 + 侧栏全文阅读抽屉。
 
 ![会话视图](docs/assets/demo.png)
 
