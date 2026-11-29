@@ -1716,10 +1716,18 @@ async function runChatComposer() {
     });
     return r.json();
   };
+  const longMsgText = [
+    "诊断结论（只读，未改文件）：",
+    "[verified] oracle_reachable_ceiling_v9.json: same_singer_oracle_f0 bypass overall mae_octfold_c=127.24c、rule_physics=125.81c（仅 -1.43c）。",
+    "[处方 A] render_single_rollout 增加显式 f0_mode/oracle_f0_override，重建 controller obs64 pitch fields 与误差 EMA/速度/加速度，审计拆分 judge-only / oracle。",
+    "[处方 B] 用 e_oct=min(abs(py-px),abs(py-px-1200),abs(py-px+1200)) 统计八度误差并同步校验 `limit=0` 边界行为。",
+    "```rust\nassert_eq!(page.len(), 0);\n```",
+    "请核对上述 3 项结论并回复确认。",
+  ].join("\n");
   const m1 = await postMsg({
     from: "claude:proj-0",
     to: "omp:omp1",
-    text: "请核对一下分页重构的边界测试，顺便看下 `limit=0` 行为。",
+    text: longMsgText,
     deliver: "inbox",
   });
   await postMsg({
@@ -1727,17 +1735,20 @@ async function runChatComposer() {
     to: "claude:proj-0",
     reply_to: m1.message.id,
     kind: "reply",
-    text: "已核对完成，3 项分页边界与 `limit=0` 全部通过。",
+    text: "已核对完成，3 项结论与 `limit=0` 边界全部通过。",
     deliver: "inbox",
   });
 
   await load(`${api}/demo?token=${TOKEN}&select=${enc("claude:proj-0")}`);
   await waitFor(`document.querySelectorAll('#thread .xagent-card').length >= 2`, 8_000, "xagent cards on claude");
   await shot(join("visual", "xagent-1480-light.png"));
+  const lightAudit = await cdp.eval(`__e2e.audit('#app')`);
   await scheme("dark");
   await sleep(260);
   await shot(join("visual", "xagent-1480-dark.png"));
+  const darkAudit = await cdp.eval(`__e2e.audit('#app')`);
   await scheme("light");
+  await sleep(200);
 
   const cards = await cdp.eval(`(() => [...document.querySelectorAll('#thread .xagent-card')].map((c) => ({
     dir: c.classList.contains('in') ? 'in' : 'out',
@@ -1745,18 +1756,59 @@ async function runChatComposer() {
     peer: c.querySelector('.xagent-peer')?.dataset.jumpPeer || '',
     peerText: c.querySelector('.xagent-peer')?.textContent?.trim() || '',
     body: c.querySelector('.xagent-body')?.textContent?.trim() || '',
+    moreText: c.querySelector('.xagent-more')?.textContent?.trim() || '',
+    height: Math.round(c.getBoundingClientRect().height),
   })))()`);
-  const hasBoth = cards.some((c) => c.dir === "out" && c.peer === "omp:omp1") && cards.some((c) => c.dir === "in" && c.peer === "omp:omp1");
-  report("[chat] cross-agent messages render dedicated relay cards with peer identity", hasBoth, JSON.stringify(cards.map((c) => `${c.dir}:${c.peer}`)));
+  const outCard = cards.find((c) => c.dir === "out" && c.peer === "omp:omp1");
+  const inCard = cards.find((c) => c.dir === "in" && c.peer === "omp:omp1");
+  const hasBoth = Boolean(outCard && inCard);
+  report("[chat] cross-agent messages render compact relay cards with peer identity", hasBoth && outCard.height <= 125 && outCard.moreText.includes("查看全文"),
+    `outH=${outCard?.height}px · more=${outCard?.moreText} · ${JSON.stringify(cards.map((c) => `${c.dir}:${c.peer}`))}`);
+  report("[chat] compact cross-agent cards pass light/dark WCAG AA and layout audit",
+    !lightAudit.overflow.length && !lightAudit.overlap.length && !lightAudit.contrast.length && !darkAudit.overflow.length && !darkAudit.overlap.length && !darkAudit.contrast.length,
+    [...lightAudit.contrast, ...darkAudit.contrast, ...lightAudit.overflow, ...darkAudit.overflow].slice(0, 4).join(" | "));
 
-  // Jump Claude -> omp by clicking the outgoing card's peer pill.
-  await click(`#thread .xagent-card.out .xagent-peer[data-jump-peer="omp:omp1"]`);
-  await waitFor(`new URL(location.href).searchParams.get('select') === 'omp:omp1' && !!document.querySelector('#thread .xagent-card.in .xagent-peer[data-jump-peer="claude:proj-0"]')`, 8_000, "jump to omp");
+  // Open full-content slide-over drawer from long card, verify Markdown & Esc close.
+  await click(`#thread .xagent-card.out .xagent-more`);
+  await waitFor(`document.querySelector('#xagent-drawer')?.classList.contains('in') && document.querySelector('#xad-md pre code')?.textContent?.includes('page.len()')`, 4_000, "xagent drawer open");
+  await sleep(260);
+  await shot(join("visual", "xagent-drawer-1480-light.png"));
+  const drawerLightAudit = await cdp.eval(`__e2e.audit('#xagent-drawer')`);
+  await scheme("dark");
+  await sleep(260);
+  await shot(join("visual", "xagent-drawer-1480-dark.png"));
+  const drawerDarkAudit = await cdp.eval(`__e2e.audit('#xagent-drawer')`);
+  await scheme("light");
+  await sleep(180);
+  report("[chat] clicking 查看全文 opens slide-over reader drawer with full Markdown and AA contrast",
+    !drawerLightAudit.overflow.length && !drawerLightAudit.contrast.length && !drawerDarkAudit.overflow.length && !drawerDarkAudit.contrast.length,
+    [...drawerLightAudit.contrast, ...drawerDarkAudit.contrast].slice(0, 4).join(" | "));
+
+  // Jump Claude -> omp directly from the reader drawer's peer button (also closes drawer).
+  await click(`#xagent-drawer .xagent-peer[data-jump-peer="omp:omp1"]`);
+  await waitFor(`!document.querySelector('#xagent-drawer').classList.contains('in') && new URL(location.href).searchParams.get('select') === 'omp:omp1' && !!document.querySelector('#thread .xagent-card.in .xagent-peer[data-jump-peer="claude:proj-0"]')`, 8_000, "jump to omp from drawer");
   const jumpedHit = await cdp.eval(`!!document.querySelector('#thread .xagent-card.in.hit-target')`);
-  // Jump back omp -> Claude by clicking the incoming card's peer pill.
+  // Jump back omp -> Claude by clicking the incoming card's inline peer pill.
   await click(`#thread .xagent-card.in .xagent-peer[data-jump-peer="claude:proj-0"]`);
   await waitFor(`new URL(location.href).searchParams.get('select') === 'claude:proj-0' && !!document.querySelector('#thread .xagent-card.out.hit-target')`, 8_000, "jump back to claude");
   report("[chat] cross-agent relay cards support two-way jump with target highlight", jumpedHit, `claude -> omp (hit=${jumpedHit}) -> claude`);
+
+  // 4. Multi-tab regression: 3 simultaneous /demo tabs never exhaust Chrome's 6-connection HTTP/1.1 pool.
+  const extraTabs = [];
+  try {
+    for (let i = 0; i < 2; i++) {
+      const t = await fetch(`http://127.0.0.1:${CDP_PORT}/json/new?${enc(`${api}/demo?token=${TOKEN}&select=${enc("claude:proj-0")}`)}`, { method: "PUT" }).then((r) => r.json());
+      extraTabs.push(t.id);
+    }
+    await sleep(600);
+    const t0 = performance.now();
+    await click(`.row[data-key="omp:omp1"]`);
+    await waitFor(`new URL(location.href).searchParams.get('select') === 'omp:omp1' && !document.querySelector('#thread .sk') && document.querySelectorAll('#thread .ev').length > 0`, 3_000, "3-tab switch");
+    const dt = Math.round(performance.now() - t0);
+    report("[chat] 3 simultaneous /demo tabs switch sessions without HTTP/1.1 pool stall", dt < 2000, `${dt} ms`);
+  } finally {
+    for (const id of extraTabs) await fetch(`http://127.0.0.1:${CDP_PORT}/json/close/${id}`).catch(() => {});
+  }
   report("[chat] no page errors", cdp.errors.length === 0, cdp.errors.slice(0, 3).join(" | "));
 }
 

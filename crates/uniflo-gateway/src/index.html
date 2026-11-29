@@ -592,46 +592,61 @@ svg.mbi { width: 14px; height: 14px; flex: none; display: inline-block; vertical
 .k-user_message.xagent .when { display: none; }
 .bus-bubble { max-width: 82%; padding: 11px 16px; border-radius: 18px 18px 6px 18px; background: light-dark(color-mix(in srgb, var(--accent-solid) 10%, #ffffff), color-mix(in srgb, var(--accent-solid) 20%, var(--bg-raised))); color: var(--text); font-size: var(--fs-base); line-height: 1.65; white-space: pre-wrap; word-break: break-word; border: 1px solid light-dark(color-mix(in srgb, var(--accent-solid) 24%, transparent), color-mix(in srgb, var(--accent-solid) 38%, transparent)); }
 .bus-meta { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: var(--fs-2xs); color: var(--text-3); padding: 0 4px; }
-.bus-meta .btag, .xagent-right .btag { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; background: var(--hover); color: var(--text-2); font-size: var(--fs-2xs); font-weight: 500; white-space: nowrap; }
+.bus-meta .btag, .xagent-left .btag, .xagent-right .btag, .xad-title .btag { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; background: var(--hover); color: var(--text-2); font-size: var(--fs-2xs); font-weight: 500; white-space: nowrap; }
 .btag.ok { background: var(--work-bg); color: var(--work); }
 .btag.acc { background: var(--accent-bg); color: var(--accent); }
 .btag.warn { background: var(--warn-bg); color: var(--warn); }
 
-.xagent-wrap { display: flex; flex-direction: column; gap: 8px; width: 100%; }
-.xagent-card { position: relative; border-radius: 14px; border: 1px solid var(--xa-bd); background: var(--xa-bg); overflow: hidden; transition: border-color var(--dur), box-shadow var(--dur); }
-.xagent-card::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 3.5px; background: var(--xa-bar); }
-.xagent-card.in {
+.xagent-wrap { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+.xagent-card { position: relative; border-radius: 10px; border: 1px solid var(--border-2); background: var(--xa-bg); overflow: hidden; transition: border-color var(--dur), box-shadow var(--dur); }
+.xagent-card::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 3px; background: var(--xa-bar); }
+.xagent-card:hover { border-color: var(--xa-bd); }
+.xagent-card.in, .xad-tone-in {
   --xa-bar: light-dark(#0d9488, #2dd4bf);
-  --xa-bd: light-dark(rgba(13, 148, 136, .26), rgba(45, 212, 191, .28));
-  --xa-bg: light-dark(rgba(13, 148, 136, .04), rgba(45, 212, 191, .055));
-  --xa-head-bg: light-dark(rgba(13, 148, 136, .085), rgba(45, 212, 191, .105));
+  --xa-bd: light-dark(rgba(13, 148, 136, .34), rgba(45, 212, 191, .34));
+  --xa-bg: light-dark(color-mix(in srgb, #0d9488 3%, var(--bg-raised)), color-mix(in srgb, #2dd4bf 5%, var(--bg-raised)));
+  --xa-chip-bg: light-dark(rgba(13, 148, 136, .10), rgba(45, 212, 191, .14));
   --xa-fg: light-dark(#0f766e, #5eead4);
 }
-.xagent-card.out {
+.xagent-card.out, .xad-tone-out {
   --xa-bar: light-dark(#4f46e5, #818cf8);
-  --xa-bd: light-dark(rgba(79, 70, 229, .24), rgba(129, 140, 248, .28));
-  --xa-bg: light-dark(rgba(79, 70, 229, .035), rgba(129, 140, 248, .06));
-  --xa-head-bg: light-dark(rgba(79, 70, 229, .075), rgba(129, 140, 248, .11));
+  --xa-bd: light-dark(rgba(79, 70, 229, .30), rgba(129, 140, 248, .34));
+  --xa-bg: light-dark(color-mix(in srgb, #4f46e5 2.6%, var(--bg-raised)), color-mix(in srgb, #818cf8 5.5%, var(--bg-raised)));
+  --xa-chip-bg: light-dark(rgba(79, 70, 229, .09), rgba(129, 140, 248, .15));
   --xa-fg: light-dark(#4338ca, #a5b4fc);
 }
-.xagent-card.hit-target { box-shadow: 0 0 0 2px var(--xa-bar), 0 8px 24px -10px var(--xa-bar); }
-.xagent-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 7px 12px 7px 15px; background: var(--xa-head-bg); border-bottom: 1px solid var(--xa-bd); }
-.xagent-left { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1 1 auto; flex-wrap: wrap; }
-.xagent-dir { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-2xs); font-weight: 650; color: var(--xa-fg); letter-spacing: .01em; white-space: nowrap; }
-.xagent-dir svg.i { width: 12px; height: 12px; flex: none; }
-.xagent-peer { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; height: 24px; padding: 0 9px 0 5px; border-radius: 999px; border: 1px solid var(--xa-bd); background: var(--bg-raised); color: var(--text); font-size: var(--fs-xs); font-weight: 500; cursor: pointer; transition: border-color var(--dur), transform var(--dur); }
-.xagent-peer:hover { border-color: var(--xa-bar); background: var(--bg); transform: translateY(-0.5px); }
+.xagent-card.hit-target { border-color: var(--xa-bar); box-shadow: 0 0 0 2px var(--xa-bar), 0 8px 22px -10px var(--xa-bar); }
+.xagent-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 6px 10px 3px 13px; }
+.xagent-left { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; flex-wrap: wrap; }
+.xagent-dir { display: inline-flex; align-items: center; gap: 3px; padding: 1px 6px; border-radius: 5px; background: var(--xa-chip-bg); font-size: var(--fs-2xs); font-weight: 600; color: var(--xa-fg); letter-spacing: .01em; white-space: nowrap; }
+.xagent-dir svg.i { width: 11px; height: 11px; flex: none; }
+.xagent-peer { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; height: 22px; padding: 0 8px 0 4px; border-radius: 999px; border: 1px solid var(--border-2); background: var(--bg); color: var(--text); font-size: var(--fs-xs); font-weight: 500; cursor: pointer; transition: border-color var(--dur), transform var(--dur); }
+.xagent-peer:hover { border-color: var(--xa-bar); transform: translateY(-0.5px); }
 .xagent-peer .xa-h { font-weight: 600; white-space: nowrap; flex: none; }
 .xagent-peer .xa-sep { color: var(--text-3); flex: none; }
 .xagent-peer .xa-t { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; max-width: 240px; }
 .xagent-peer .xa-go { font-size: 11px; color: var(--xa-fg); font-weight: 650; flex: none; margin-left: 1px; }
 .xagent-peer.static { cursor: default; }
-.xagent-peer.static:hover { border-color: var(--xa-bd); background: var(--bg-raised); transform: none; }
+.xagent-peer.static:hover { border-color: var(--border-2); transform: none; }
 .xagent-right { display: inline-flex; align-items: center; gap: 6px; flex: none; font-size: var(--fs-2xs); color: var(--text-3); font-variant-numeric: tabular-nums; }
 .xagent-id { font-family: var(--font-mono); color: var(--text-3); }
-.xagent-body { padding: 10px 14px 11px 15px; font-size: var(--fs-base); line-height: 1.66; color: var(--text); word-break: break-word; }
-.xagent-body > :first-child { margin-top: 0; }
-.xagent-body > :last-child { margin-bottom: 0; }
+.xagent-preview-row { display: flex; align-items: flex-end; gap: 10px; padding: 2px 10px 8px 13px; }
+.xagent-body { flex: 1 1 auto; min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; max-height: 3.16em; font-size: var(--fs-sm); line-height: 1.56; color: var(--text-2); word-break: break-word; cursor: pointer; }
+.xagent-body:hover { color: var(--text); }
+.xagent-more { flex: none; display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 9px; border-radius: 999px; border: 1px solid var(--xa-bd); background: var(--xa-chip-bg); color: var(--xa-fg); font-size: var(--fs-2xs); font-weight: 600; white-space: nowrap; cursor: pointer; transition: border-color var(--dur), transform var(--dur); }
+.xagent-more:hover { border-color: var(--xa-bar); transform: translateY(-0.5px); }
+.xagent-more.subtle { border-color: var(--border-2); background: transparent; color: var(--text-2); font-weight: 500; }
+.xagent-more.subtle:hover { border-color: var(--xa-bd); color: var(--text); }
+.drawer.xagent-drawer { width: min(580px, 94vw); }
+.xad-head { gap: 10px; }
+.xad-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.xad-actions { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.xad-sub { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 10px 20px; border-bottom: 1px solid var(--border); background: var(--bg-raised); font-size: var(--fs-xs); color: var(--text-2); }
+.xad-sub .xagent-peer { height: 26px; padding: 0 10px 0 6px; }
+.xad-sub .xagent-peer .xa-t { max-width: 280px; }
+.xad-meta { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: var(--fs-2xs); color: var(--text-3); font-variant-numeric: tabular-nums; }
+.xad-body { padding: 18px 22px 28px; }
+.xad-body .md { font-size: var(--fs-base); line-height: 1.7; }
 .ev { position: relative; }
 .ev.enter { animation: enter 240ms var(--ease); }
 .ev + .ev { margin-top: 8px; }
@@ -1649,6 +1664,18 @@ SOFTWARE.
   </div>
 </aside>
 
+<aside class="drawer xagent-drawer" id="xagent-drawer" aria-label="跨 Agent 消息全文" aria-hidden="true" inert>
+  <div class="drawer-h xad-head">
+    <div class="xad-title" id="xad-title"></div>
+    <div class="xad-actions">
+      <button class="btn sm" id="xad-copy" type="button">复制全文</button>
+      <button class="icon-btn" id="xad-close" type="button" aria-label="关闭"><svg class="i" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    </div>
+  </div>
+  <div class="xad-sub" id="xad-sub"></div>
+  <div class="drawer-b xad-body"><div class="md txt" id="xad-md"></div></div>
+</aside>
+
 <div class="palette" id="palette" hidden>
   <div class="palette-box" role="dialog" aria-label="命令面板">
     <div class="palette-in"><svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="pal-q" placeholder="跳转视图、会话或执行操作…" autocomplete="off" spellcheck="false" aria-label="命令面板搜索"><kbd>esc</kbd></div>
@@ -2274,7 +2301,7 @@ const IS_WIN = /win/i.test(navigator.userAgentData?.platform || navigator.platfo
 
 let API = "";
 let READ_ONLY = false;
-let transport = P.get("transport") || localStorage.getItem("uniflo.transport") || "sse";
+let transport = P.get("transport") || localStorage.getItem("uniflo.transport") || "ws";
 let lastSeq = 0;
 let harnesses = new Map();          // id -> Harness
 let sessions = new Map();           // key -> Session (current result set)
@@ -2605,10 +2632,10 @@ function renderChecks() {
   sum.textContent = `${good}/${CHECKS.length}`;
   sum.className = good === CHECKS.length ? "ok" : "ok bad";
 }
-async function api(name, path, q) {
+async function api(name, path, q, opts) {
   const t0 = performance.now();
   try {
-    const r = await fetch(url(path, q));
+    const r = await fetch(url(path, q), opts);
     const text = await r.text();
     const ms = performance.now() - t0;
     const body = q && q.format === "ndjson" ? text.split("\n").filter(Boolean).map((l) => JSON.parse(l)) : JSON.parse(text);
@@ -2617,13 +2644,13 @@ async function api(name, path, q) {
     $("#m-rest").textContent = ms.toFixed(1) + "ms";
     return { body, ms, seq: Number(r.headers.get("x-uniflo-seq") || 0) };
   } catch (e) {
-    check(name, false, performance.now() - t0, String(e.message || e));
+    if (e?.name !== "AbortError") check(name, false, performance.now() - t0, String(e.message || e));
     throw e;
   }
 }
 // Plain JSON GET for the views (no self-check bookkeeping); errors carry the HTTP status.
-async function getJson(path, q) {
-  const r = await fetch(url(path, q));
+async function getJson(path, q, opts) {
+  const r = await fetch(url(path, q), opts);
   const body = await r.json().catch(() => ({}));
   if (!r.ok) throw Object.assign(new Error(body.error || `HTTP ${r.status}`), { status: r.status });
   return body;
@@ -4143,7 +4170,11 @@ function refreshPendingTools() {
 
 // `at`: open the session around one event (a search hit) and highlight it. The window may stop
 // short of the newest events; then live appends wait behind a "jump to latest" button.
+let selectAC = null;
 async function select(key, reveal = true, at = null) {
+  selectAC?.abort();
+  const ac = (selectAC = new AbortController());
+  const sig = { signal: ac.signal };
   if (reveal) {
     $("#app").classList.add("thread-open");
     if (narrowLayout.matches) $("#show-list")?.focus();
@@ -4154,16 +4185,26 @@ async function select(key, reveal = true, at = null) {
   if ($("#timeline").hidden) chatPin = { bottom: true, top: 0 };
   if (TR.key !== key && needsTraj(shownTab())) { resetTraj(key); paintTab(); }
   setp({ select: key, at });
+  // Paint the header & composer immediately from list cache so switching sessions never lingers on the previous header.
+  const cached = sessions.get(key);
+  if (cached) {
+    current = cached;
+    renderHead(cached);
+    syncComposer();
+    syncWorkingElapsed();
+  }
   T = { key, at, evs: new Map(), nodes: new Map(), calls: new Map(), results: new Map(), busMsgs: new Map(), busNodes: new Map(), renderedBusIds: new Set(), open: T?.key === key ? T.open : new Set(), openGroups: T?.key === key ? T.openGroups : new Set(), closedGroups: T?.key === key ? T.closedGroups : new Set(), loading: true, loadingEarlier: false, pending: [], nextBefore: null, window: false };
+  XAGENT_STORE.clear();
+  closeXAgentDrawer(false);
   const mine = T;
   $("#timeline").innerHTML = `<div class="wrap" id="thread">${Array.from({ length: 4 }, (_, i) => `<div style="margin:18px 0;${i % 2 ? "" : "display:flex;justify-content:flex-end"}"><div class="sk" style="height:${i % 2 ? 64 : 34}px;width:${i % 2 ? 100 : 45}%"></div></div>`).join("")}</div>`;
   const enc = encodeURIComponent(key);
+  const busPromise = at ? null : getJson("/v1/messages", { peer: key, limit: 30 }, sig).catch(() => null);
   try {
-    const [s, ev, latest, busInbox] = await Promise.all([
-      api("session", `/v1/sessions/${enc}`),
-      api("events", `/v1/sessions/${enc}/events`, at ? { around: at, limit: PAGE, max_text: MAX_TEXT } : { limit: PAGE, max_text: MAX_TEXT }),
-      at ? getJson(`/v1/sessions/${enc}/events`, { limit: 1, max_text: 1 }) : null,
-      at ? null : getJson("/v1/messages", { peer: key, limit: 30 }).catch(() => null),
+    const [s, ev, latest] = await Promise.all([
+      api("session", `/v1/sessions/${enc}`, undefined, sig),
+      api("events", `/v1/sessions/${enc}/events`, at ? { around: at, limit: PAGE, max_text: MAX_TEXT } : { limit: PAGE, max_text: MAX_TEXT }, sig),
+      at ? getJson(`/v1/sessions/${enc}/events`, { limit: 1, max_text: 1 }, sig) : null,
     ]);
     if (T !== mine) return;
     current = s.body;
@@ -4174,9 +4215,6 @@ async function select(key, reveal = true, at = null) {
     $("#timeline").innerHTML = `<div class="wrap" id="thread"><button id="more" type="button" aria-live="polite" aria-atomic="true" aria-busy="false" title="向上滚动也会自动加载更早事件">${icon("up")}<span>到最顶</span></button>${T.window ? `<button id="newer">${icon("down")}跳到最新</button>` : ""}</div>
       <div class="working-line" id="working"${current.status === "work" ? "" : " hidden"}><span class="wk-ic"><span class="spin"></span></span><span class="shimmer">思考中</span><span class="wk-el" id="working-el"></span></div>`;
     for (const e of ev.body.events) upsertEvent(e, false);
-    if (!T.window && busInbox?.messages?.length) {
-      for (const m of busInbox.messages) upsertBusMessage(m, false);
-    }
     T.loading = false;
     if (!T.window) for (const e of T.pending) upsertEvent(e, true);   // live events that raced the history fetch
     T.pending = [];
@@ -4185,10 +4223,25 @@ async function select(key, reveal = true, at = null) {
     syncComposer();
     syncWorkingElapsed();
     refreshPeerChannel(current);
+    const applyBus = (busInbox) => {
+      if (T !== mine || T.window || !busInbox?.messages?.length) return;
+      for (const m of busInbox.messages) upsertBusMessage(m, false);
+      if (pendingJumpMsgId) revealCrossAgentMsg(pendingJumpMsgId);
+    };
+    if (busPromise) {
+      busPromise.then(applyBus);
+    }
     if (at) revealEvent(at);
-    else if (pendingJumpMsgId) revealCrossAgentMsg(pendingJumpMsgId);
-    else scrollBottom(true);
+    else if (pendingJumpMsgId) {
+      // If the card is already in the transcript, reveal immediately; otherwise busPromise.then(applyBus) will reveal it.
+      if ($(`#thread [data-xagent-id="${CSS.escape(pendingJumpMsgId)}"], #thread [data-bus-id="${CSS.escape(pendingJumpMsgId)}"]`)) {
+        revealCrossAgentMsg(pendingJumpMsgId);
+      } else {
+        scrollBottom(true);
+      }
+    } else scrollBottom(true);
   } catch (e) {
+    if (e?.name === "AbortError") return;
     if (T === mine) $("#timeline").innerHTML = `<div class="empty"><h3>加载失败</h3><p>${esc(e.message)}</p></div>`;
   }
 }
@@ -4221,6 +4274,11 @@ function peerDisplay(peerKey) {
   const jumpable = Boolean(peerKey && peerKey.includes(":") && peerKey !== "web-demo");
   return { harness: h, title, jumpable };
 }
+const XAGENT_STORE = new Map();
+let xagentUidSeq = 0;
+let activeXAgentText = "";
+let xagentBackFocus = null;
+
 function hydratePeerMeta(peerKey) {
   if (!peerKey || !peerKey.includes(":") || peerKey === "web-demo") return;
   if (sessions.has(peerKey) || peerMetaCache.has(peerKey) || peerMetaPending.has(peerKey)) return;
@@ -4228,10 +4286,33 @@ function hydratePeerMeta(peerKey) {
   getJson(`/v1/sessions/${encodeURIComponent(peerKey)}`).then((s) => {
     if (!s?.key) return;
     peerMetaCache.set(peerKey, s);
-    for (const el of $$("#thread [data-peer-title]")) {
+    for (const el of $$("#thread [data-peer-title], #xagent-drawer [data-peer-title]")) {
       if (el.dataset.peerTitle === peerKey && s.title) el.textContent = s.title;
     }
   }).catch(() => {}).finally(() => peerMetaPending.delete(peerKey));
+}
+function xagentExcerpt(raw) {
+  const lines = String(raw || "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/```[\w+#.-]*\n?/g, "")
+    .split("\n")
+    .map((l) => l
+      .replace(/^\s*(?:#{1,6}\s+|>\s?|[-*+]\s+)/, "")
+      .replace(/`([^`\n]+)`/g, "$1")
+      .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+      .trim())
+    .filter(Boolean);
+  return lines.join(" ");
+}
+function xagentIsLong(raw) {
+  const s = String(raw || "").trim();
+  if (s.length > 110) return true;
+  if (/```|\n\s*\|.*\|/.test(s)) return true;
+  return s.split(/\r?\n/).filter((l) => l.trim()).length > 2;
+}
+function xagentLenLabel(raw) {
+  const n = [...String(raw || "").trim()].length;
+  return n >= 1000 ? (n / 1000).toFixed(1) + "k 字" : n + " 字";
 }
 function parseCrossAgentText(raw) {
   if (!raw || typeof raw !== "string") return null;
@@ -4260,8 +4341,11 @@ function parseCrossAgentText(raw) {
   return null;
 }
 function renderXAgentCard({ dir, id, peerKey, replyTo, text, ts, tagCls, tagTxt, isReply }) {
+  const uid = `xa-${++xagentUidSeq}`;
+  const fullText = String(text || "");
+  XAGENT_STORE.set(uid, { dir, id, peerKey, replyTo, text: fullText, ts, tagCls, tagTxt, isReply });
   const peer = peerDisplay(peerKey);
-  const dirLabel = dir === "in" ? "收到 · 来自" : isReply ? "回复给" : "发往";
+  const dirLabel = dir === "in" ? "收到" : isReply ? "回复" : "发往";
   const dirArrow = dir === "in" ? "↙" : isReply ? "↩" : "↗";
   const peerHtml = peer.jumpable
     ? `<button type="button" class="xagent-peer" data-jump-peer="${esc(peerKey)}" data-jump-msg="${esc(id || "")}" title="跳转到 ${esc(hname(peer.harness))} · ${esc(peer.title)}">${tile(peer.harness, "xs")}<span class="xa-h">${esc(hname(peer.harness))}</span><span class="xa-sep">·</span><span class="xa-t" data-peer-title="${esc(peerKey)}">${esc(peer.title)}</span><span class="xa-go">↗</span></button>`
@@ -4270,7 +4354,12 @@ function renderXAgentCard({ dir, id, peerKey, replyTo, text, ts, tagCls, tagTxt,
   const statusChip = tagTxt ? `<span class="btag ${tagCls || ""}">${esc(tagTxt)}</span>` : "";
   const idHtml = id ? `<span class="xagent-id">#${esc(id)}</span>` : "";
   const timeHtml = ts ? `<span>${clock(ts)}</span>` : "";
-  return `<div class="xagent-card ${dir}"${id ? ` data-xagent-id="${esc(id)}"` : ""} data-peer-key="${esc(peerKey || "")}">
+  const isLong = xagentIsLong(fullText);
+  const excerpt = xagentExcerpt(fullText);
+  const moreBtn = isLong
+    ? `<button type="button" class="xagent-more" data-open-xagent="${uid}">查看全文 · ${xagentLenLabel(fullText)} ›</button>`
+    : `<button type="button" class="xagent-more subtle" data-open-xagent="${uid}">详情 ›</button>`;
+  return `<div class="xagent-card ${dir}"${id ? ` data-xagent-id="${esc(id)}"` : ""} data-peer-key="${esc(peerKey || "")}" data-xagent-uid="${uid}">
     <div class="xagent-head">
       <div class="xagent-left">
         <span class="xagent-dir"><span aria-hidden="true">${dirArrow}</span><span>${dirLabel}</span></span>
@@ -4279,8 +4368,47 @@ function renderXAgentCard({ dir, id, peerKey, replyTo, text, ts, tagCls, tagTxt,
       </div>
       <div class="xagent-right">${statusChip}${idHtml}${timeHtml}</div>
     </div>
-    <div class="xagent-body md txt">${md(text || "")}</div>
+    <div class="xagent-preview-row">
+      <div class="xagent-body txt" data-open-xagent="${uid}" title="点击侧栏查看全文">${esc(excerpt)}</div>
+      ${moreBtn}
+    </div>
   </div>`;
+}
+function openXAgentDrawer(uid) {
+  const rec = XAGENT_STORE.get(uid);
+  if (!rec) return;
+  closeDiag();
+  const d = $("#xagent-drawer");
+  xagentBackFocus = document.activeElement;
+  activeXAgentText = rec.text || "";
+  const peer = peerDisplay(rec.peerKey);
+  const dirLabel = rec.dir === "in" ? "收到 · 来自" : rec.isReply ? "回复给" : "发往";
+  const dirArrow = rec.dir === "in" ? "↙" : rec.isReply ? "↩" : "↗";
+  const statusChip = rec.tagTxt ? `<span class="btag ${rec.tagCls || ""}">${esc(rec.tagTxt)}</span>` : "";
+  const replyChip = rec.replyTo ? `<span class="btag">↩ ${esc(rec.replyTo)}</span>` : "";
+  $("#xad-title").innerHTML = `<span class="xagent-dir"><span aria-hidden="true">${dirArrow}</span><span>${dirLabel}</span></span>${rec.id ? `<span class="xagent-id">#${esc(rec.id)}</span>` : ""}${statusChip}${replyChip}`;
+  const peerHtml = peer.jumpable
+    ? `<button type="button" class="xagent-peer" data-jump-peer="${esc(rec.peerKey)}" data-jump-msg="${esc(rec.id || "")}" title="跳转到 ${esc(hname(peer.harness))} · ${esc(peer.title)}">${tile(peer.harness, "xs")}<span class="xa-h">${esc(hname(peer.harness))}</span><span class="xa-sep">·</span><span class="xa-t" data-peer-title="${esc(rec.peerKey)}">${esc(peer.title)}</span><span class="xa-go">跳转到会话 ↗</span></button>`
+    : `<span class="xagent-peer static"><span class="xa-h">${esc(rec.peerKey || "Agent")}</span></span>`;
+  $("#xad-sub").innerHTML = `${peerHtml}<span class="xad-meta">${rec.ts ? `<span>${stamp(rec.ts)}</span>` : ""}<span>共 ${xagentLenLabel(rec.text)}</span></span>`;
+  $("#xad-md").innerHTML = md(rec.text || "");
+  d.classList.remove("xad-tone-in", "xad-tone-out");
+  d.classList.add(`xad-tone-${rec.dir}`);
+  d.inert = false;
+  d.setAttribute("aria-hidden", "false");
+  d.classList.add("in");
+  $("#scrim").hidden = false;
+  $("#xad-close").focus();
+}
+function closeXAgentDrawer(restoreFocus = true) {
+  const d = $("#xagent-drawer");
+  if (!d || !d.classList.contains("in")) return;
+  d.classList.remove("in");
+  d.inert = true;
+  d.setAttribute("aria-hidden", "true");
+  if (!$("#diag").classList.contains("in")) $("#scrim").hidden = true;
+  if (restoreFocus) xagentBackFocus?.focus?.();
+  xagentBackFocus = null;
 }
 function renderXAgentWrap(items, ts) {
   return `<div class="xagent-wrap">${items.map((m) => renderXAgentCard({
@@ -4307,6 +4435,7 @@ function revealCrossAgentMsg(msgId) {
 }
 function jumpToPeerSession(peerKey, msgId = null) {
   if (!peerKey || !peerKey.includes(":")) return;
+  closeXAgentDrawer(false);
   pendingJumpMsgId = msgId || null;
   openSession(peerKey);
 }
@@ -4531,24 +4660,51 @@ async function sendChatMessage() {
     inp.focus();
   }
 }
-function connectMsgStream() {
+let msgChannel = null;
+let msgReconnectTimer = null;
+function handleBusStreamMessage(m) {
+  if (T && !T.loading && !T.window && current && (m.to === current.key || m.from === current.key)) {
+    upsertBusMessage(m, true);
+  }
+}
+function openMsgEventSource(relay) {
+  clearTimeout(msgReconnectTimer);
   msgStream?.close();
   try {
     const es = new EventSource(url("/v1/messages/stream"));
     es.addEventListener("message", (ev) => {
       try {
         const m = JSON.parse(ev.data);
-        if (T && !T.loading && !T.window && current && (m.to === current.key || m.from === current.key)) {
-          upsertBusMessage(m, true);
-        }
+        handleBusStreamMessage(m);
+        if (relay) msgChannel?.postMessage({ type: "msg", m });
       } catch {}
     });
     es.onerror = () => {
       es.close();
-      setTimeout(connectMsgStream, 3000);
+      if (msgStream === es) msgStream = null;
+      msgReconnectTimer = setTimeout(() => openMsgEventSource(relay), 3000);
     };
     msgStream = es;
   } catch {}
+}
+// Share one /v1/messages/stream SSE across all same-origin tabs via Web Locks + BroadcastChannel
+// so opening many /demo tabs never exhausts Chrome's 6-connection HTTP/1.1 per-origin pool.
+function connectMsgStream() {
+  const key = `uniflo-msg-stream:${API}`;
+  if (typeof BroadcastChannel === "function" && navigator.locks?.request) {
+    try {
+      msgChannel?.close();
+      msgChannel = new BroadcastChannel(key);
+      msgChannel.onmessage = (ev) => {
+        if (ev.data?.type === "msg" && ev.data.m) handleBusStreamMessage(ev.data.m);
+      };
+      navigator.locks.request(key, () => new Promise(() => {
+        openMsgEventSource(true);
+      })).catch(() => openMsgEventSource(false));
+      return;
+    } catch {}
+  }
+  openMsgEventSource(false);
 }
 function revealEvent(id) {
   const node = T.nodes.get(id) || $(`#timeline [data-id="${CSS.escape(id)}"]`);
@@ -6299,6 +6455,7 @@ function cycleTheme() {
   toast(`主题：${THEMES.find(([k]) => k === theme)[1]}`);
 }
 function openDiag() {
+  closeXAgentDrawer(false);
   const d = $("#diag");
   if (d.classList.contains("in")) return closeDiag();
   d.inert = false;
@@ -6314,7 +6471,7 @@ function closeDiag() {
   d.classList.remove("in");
   d.inert = true;
   d.setAttribute("aria-hidden", "true");
-  $("#scrim").hidden = true;
+  if (!$("#xagent-drawer").classList.contains("in")) $("#scrim").hidden = true;
   $("#conn").setAttribute("aria-expanded", "false");
   $("#conn").focus();
 }
@@ -6406,7 +6563,14 @@ document.addEventListener("click", (e) => {
   const nav = t.closest("#nav [data-view]");
   if (nav) return showView(nav.dataset.view, true);
   if (t.closest("#conn")) return openDiag();
-  if (t.closest("#diag-close, #scrim")) return closeDiag();
+  if (t.closest("#diag-close")) return closeDiag();
+  if (t.closest("#xad-close")) return closeXAgentDrawer();
+  if (t.closest("#xad-copy")) {
+    navigator.clipboard?.writeText(activeXAgentText);
+    toast("已复制消息全文");
+    return;
+  }
+  if (t.closest("#scrim")) { closeDiag(); closeXAgentDrawer(); return; }
   if (t.closest("#theme")) return cycleTheme();
   if (t.closest("#open-palette")) return openPalette();
   const pal = t.closest("#pal-list [data-i]");
@@ -6440,6 +6604,8 @@ document.addEventListener("click", (e) => {
   if (kt) return kidAct(kt);
   const jp = t.closest("[data-jump-peer]");
   if (jp) return jumpToPeerSession(jp.dataset.jumpPeer, jp.dataset.jumpMsg);
+  const ox = t.closest("[data-open-xagent]");
+  if (ox) return openXAgentDrawer(ox.dataset.openXagent);
   const row = t.closest(".row[data-key]");
   if (row) return select(row.dataset.key);
   const tg = t.closest(".t3-group-row");
@@ -6665,6 +6831,7 @@ document.addEventListener("keydown", (e) => {
   }
   if (e.key === "Escape") {
     closeMenu(); hideTip(); closeDatePicker();
+    if ($("#xagent-drawer").classList.contains("in")) return closeXAgentDrawer();
     if ($("#diag").classList.contains("in")) return closeDiag();
     if (!$("#i-pop").hidden) return closePop(true);
   }
@@ -6726,7 +6893,15 @@ setInterval(() => {
   perSecond.shift();
   perSecond.push(0);
 }, 1000);
-setInterval(() => refreshMeta().catch(() => {}), 5000);
+setInterval(() => { if (!document.hidden) refreshMeta().catch(() => {}); }, 5000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden && ready) refreshMeta().catch(() => {}); });
+window.addEventListener("pagehide", () => {
+  clearTimeout(reconnectTimer);
+  clearTimeout(msgReconnectTimer);
+  conn?.close();
+  msgStream?.close();
+  msgChannel?.close();
+});
 
 (async function main() {
   renderTheme();
@@ -6745,9 +6920,13 @@ setInterval(() => refreshMeta().catch(() => {}), 5000);
     connect();
     connectMsgStream();
     const first = P.get("select") || (r.body.find((s) => s.status === "work") || r.body[0])?.key;
-    if (first) select(first, P.has("select"), P.get("at"));
     ready = true;
-    if (view !== "sessions") viewEnter[view]?.();
+    if (view !== "sessions") {
+      viewEnter[view]?.();
+      if (first) select(first, P.has("select"), P.get("at"));
+    } else if (first) {
+      await select(first, P.has("select"), P.get("at"));
+    }
     probeTransports();
     probeServices();
   } catch (e) {
