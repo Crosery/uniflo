@@ -1688,22 +1688,75 @@ async function connectCdp(url) {
 async function runChatComposer() {
   await viewport(1480, 920);
   await scheme("light");
+  // 1. Unsupported harness (codex): composer stays hidden.
+  await load(`${api}/demo?token=${TOKEN}&select=${enc(`codex:${CODEX_ID}`)}`);
+  await waitFor(`document.querySelector('#detail-head') && !document.querySelector('#detail-head').hidden`, 8_000, "codex head");
+  const codexHidden = await cdp.eval(`!!document.querySelector('#chat-composer')?.hidden`);
+  report("[chat] composer hidden on unsupported harness (codex)", codexHidden, `hidden=${codexHidden}`);
+
+  // 2. Supported native-watchdog harness (claude): composer visible and sends message via POST /v1/messages.
   await load(`${api}/demo?token=${TOKEN}&select=${enc("claude:proj-0")}`);
   await waitFor(`!document.querySelector('#chat-composer').hidden && !!document.querySelector('#composer-peer-chip').textContent.trim()`, 8_000, "composer visible");
-  // Toggle to inbox-only mode in synthetic test so sending never spawns a real external harness CLI.
-  await click("#composer-wake-toggle");
-  await waitFor(`document.querySelector('#composer-wake-toggle').getAttribute('aria-pressed') === 'false'`, 3_000, "wake toggled off");
   await cdp.eval(`(() => { const el = document.querySelector('#chat-input'); el.value = '来自控制台的一条测试消息'; el.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
   await waitFor(`!document.querySelector('#composer-send').disabled`, 2_000, "send enabled");
   await click("#composer-send");
   const bubble = await waitFor(`document.querySelector('#thread .k-bus_msg.out .bus-bubble')?.textContent?.trim()`, 6_000, "sent bubble").catch(() => "");
   await shot(join("visual", "chat-composer-1480-light.png"));
-  // Toggle back to default auto-wake so localStorage stays clean for subsequent runs.
-  await click("#composer-wake-toggle");
   const inbox = await apiJson(api, `/v1/messages?to=${enc("claude:proj-0")}`);
-  report("[chat] docked Herdr-style composer sends message via POST /v1/messages and renders inline bubble",
+  report("[chat] watchdog composer sends message via POST /v1/messages and renders inline bubble",
     bubble === "来自控制台的一条测试消息" && inbox.messages.some((m) => m.text === "来自控制台的一条测试消息" && m.from === "web-demo"),
     `bubble=${bubble} · inbox=${inbox.messages.length}`);
+
+  // 3. Dedicated cross-agent relay cards + bidirectional jump between claude:proj-0 <-> omp:omp1.
+  const postMsg = async (body) => {
+    const r = await fetch(`${api}/v1/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Uniflo-Write": "1", Authorization: `Bearer ${TOKEN}` },
+      body: JSON.stringify(body),
+    });
+    return r.json();
+  };
+  const m1 = await postMsg({
+    from: "claude:proj-0",
+    to: "omp:omp1",
+    text: "请核对一下分页重构的边界测试，顺便看下 `limit=0` 行为。",
+    deliver: "inbox",
+  });
+  await postMsg({
+    from: "omp:omp1",
+    to: "claude:proj-0",
+    reply_to: m1.message.id,
+    kind: "reply",
+    text: "已核对完成，3 项分页边界与 `limit=0` 全部通过。",
+    deliver: "inbox",
+  });
+
+  await load(`${api}/demo?token=${TOKEN}&select=${enc("claude:proj-0")}`);
+  await waitFor(`document.querySelectorAll('#thread .xagent-card').length >= 2`, 8_000, "xagent cards on claude");
+  await shot(join("visual", "xagent-1480-light.png"));
+  await scheme("dark");
+  await sleep(260);
+  await shot(join("visual", "xagent-1480-dark.png"));
+  await scheme("light");
+
+  const cards = await cdp.eval(`(() => [...document.querySelectorAll('#thread .xagent-card')].map((c) => ({
+    dir: c.classList.contains('in') ? 'in' : 'out',
+    id: c.dataset.xagentId || '',
+    peer: c.querySelector('.xagent-peer')?.dataset.jumpPeer || '',
+    peerText: c.querySelector('.xagent-peer')?.textContent?.trim() || '',
+    body: c.querySelector('.xagent-body')?.textContent?.trim() || '',
+  })))()`);
+  const hasBoth = cards.some((c) => c.dir === "out" && c.peer === "omp:omp1") && cards.some((c) => c.dir === "in" && c.peer === "omp:omp1");
+  report("[chat] cross-agent messages render dedicated relay cards with peer identity", hasBoth, JSON.stringify(cards.map((c) => `${c.dir}:${c.peer}`)));
+
+  // Jump Claude -> omp by clicking the outgoing card's peer pill.
+  await click(`#thread .xagent-card.out .xagent-peer[data-jump-peer="omp:omp1"]`);
+  await waitFor(`new URL(location.href).searchParams.get('select') === 'omp:omp1' && !!document.querySelector('#thread .xagent-card.in .xagent-peer[data-jump-peer="claude:proj-0"]')`, 8_000, "jump to omp");
+  const jumpedHit = await cdp.eval(`!!document.querySelector('#thread .xagent-card.in.hit-target')`);
+  // Jump back omp -> Claude by clicking the incoming card's peer pill.
+  await click(`#thread .xagent-card.in .xagent-peer[data-jump-peer="claude:proj-0"]`);
+  await waitFor(`new URL(location.href).searchParams.get('select') === 'claude:proj-0' && !!document.querySelector('#thread .xagent-card.out.hit-target')`, 8_000, "jump back to claude");
+  report("[chat] cross-agent relay cards support two-way jump with target highlight", jumpedHit, `claude -> omp (hit=${jumpedHit}) -> claude`);
   report("[chat] no page errors", cdp.errors.length === 0, cdp.errors.slice(0, 3).join(" | "));
 }
 
