@@ -40,8 +40,7 @@ pub struct MessageTarget {
     pub status: Status,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
-    /// Suggested delivery path: `"hook"` (working), `"pty_or_hook"` (idle with live pid),
-    /// or `"resume"` (offline).
+    /// Delivery path at send time: `"watchdog"` (live native background watchdog connected) or `"inbox"` (stored in bus only).
     pub delivery: String,
     /// Command that resumes the session in its harness, when supported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,14 +59,14 @@ pub struct SendMessageRequest {
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
-    /// Optional active delivery mode: `"auto"` (Herdr/tmux live injection or headless resume when idle),
-    /// `"wake"` (always attempt live injection or headless resume), or `"inbox"` (store & SSE only; default when omitted).
+    /// Optional delivery mode: `"auto"` / `"wake"` (deliver via active native background watchdog if connected, else inbox)
+    /// or `"inbox"` (store & SSE only; default when omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deliver: Option<String>,
-    /// Optional seconds (1–90) to wait inline for the target session's reply when waking/delivering.
+    /// Optional seconds (1–90) to wait inline for the target session's reply when delivering via watchdog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_secs: Option<u64>,
-    /// Auto-wake hop counter used to prevent infinite AI-to-AI wake loops (capped server-side).
+    /// Auto-wake hop counter used to prevent infinite AI-to-AI loops (capped server-side).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hop: Option<u8>,
 }
@@ -77,8 +76,7 @@ pub struct SendMessageRequest {
 pub struct SendMessageResponse {
     pub message: AgentMessage,
     pub target: MessageTarget,
-    /// Actual delivery channel used when active delivery ran (`"herdr"`, `"tmux"`, `"resume_wake"`,
-    /// `"resume_failed"`, `"inbox"`, `"inbox_busy"`, `"loop_guard"`).
+    /// Actual delivery channel used (`"watchdog"`, `"inbox"`, or `"loop_guard"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_channel: Option<String>,
     /// Human-readable delivery summary.
@@ -102,9 +100,9 @@ pub struct PeerInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     pub updated_at: i64,
-    /// Best zero-hook delivery channel currently available: `"herdr"`, `"tmux"`, `"resume_wake"`, or `"inbox"`.
+    /// Delivery channel currently available: `"watchdog"` (live native background watchdog) or `"inbox"`.
     pub channel: String,
-    /// Matched live Herdr terminal address or tmux pane id, when available.
+    /// Matched native watchdog kind (`claude_rewake`, `pi_ext`, `omp_ext`, `opencode_plugin`, `kilo_plugin`, `wait_once`, …).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<String>,
     pub unread: usize,

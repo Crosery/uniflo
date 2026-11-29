@@ -199,7 +199,7 @@ enum Cmd {
         #[arg(long, default_value_t = 300.0, hide = true)]
         idle: f64,
     },
-    /// Optional cross-agent messaging (`send`, `inbox`, `ack`, `watch`, `hook`).
+    /// Optional cross-agent messaging (`peers`, `send`, `inbox`, `ack`, `watch`, `wait`, `hook`).
     Message(message::MessageArgs),
     /// The agent Skill shipped with this binary.
     Skill {

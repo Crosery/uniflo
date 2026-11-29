@@ -129,7 +129,7 @@ async fn send_inbox_ack_sse_push_and_write_guard() {
     .await;
     assert_eq!(st, 200, "{sent}");
     assert_eq!(sent["target"]["key"], "claude:sess-a");
-    assert_eq!(sent["target"]["delivery"], "hook");
+    assert_eq!(sent["target"]["delivery"], "inbox");
     let msg_id = sent["message"]["id"].as_str().unwrap().to_owned();
 
     // SSE stream receives the message immediately without polling.
@@ -214,4 +214,171 @@ async fn high_concurrency_message_send_and_inbox_reads() {
     assert_eq!(st, 200);
     assert_eq!(inbox["messages"].as_array().unwrap().len(), 64);
     assert_eq!(inbox["unread"], 64);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_watchdog_sse_registers_prioritizes_delivery_and_supersedes() {
+    let srv = start(GuardOptions::default(), true).await;
+    let addr = srv.addr;
+
+    // 1. Connect native watchdog SSE for idle `claude:sess-b`.
+    let mut sse1 = TcpStream::connect(addr).await.unwrap();
+    let get1 = format!(
+        "GET /v1/messages/stream?to=claude:sess-b&watchdog=pi_ext HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        addr.port()
+    );
+    sse1.write_all(get1.as_bytes()).await.unwrap();
+    let mut r1 = BufReader::new(sse1);
+    loop {
+        let mut l = String::new();
+        r1.read_line(&mut l).await.unwrap();
+        if l == "\r\n" {
+            break;
+        }
+    }
+    // Initial `ready` frame flushes immediately and confirms registration.
+    let mut saw_ready = false;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let mut l = String::new();
+            r1.read_line(&mut l).await.unwrap();
+            if l.trim() == "event: ready" {
+                saw_ready = true;
+            }
+            if saw_ready && l.trim_end().starts_with("data:") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("ready event timed out");
+
+    // 2. `/v1/messages/peers` reports `channel: "watchdog"`, `terminal: "pi_ext"`.
+    let (st, peers) = req(addr, "GET", "/v1/messages/peers?limit=20", &[], None).await;
+    assert_eq!(st, 200);
+    let pb = peers["peers"].as_array().unwrap().iter().find(|p| p["key"] == "claude:sess-b").unwrap();
+    assert_eq!(pb["channel"], "watchdog");
+    assert_eq!(pb["terminal"], "pi_ext");
+
+    // 3. `POST /v1/messages` with `deliver: "auto"` hits Layer 0 `"watchdog"` without spawning resume.
+    let (st, sent) = req(
+        addr,
+        "POST",
+        "/v1/messages",
+        WRITE,
+        Some(&json!({"to":"claude:sess-b","from":"claude:sess-a","text":"hello watchdog","deliver":"auto"})),
+    )
+    .await;
+    assert_eq!(st, 200, "{sent}");
+    assert_eq!(sent["delivery_channel"], "watchdog");
+    assert_eq!(sent["target"]["delivery"], "watchdog");
+
+    // Watchdog receives the message over SSE.
+    let msg_json = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let mut l = String::new();
+            r1.read_line(&mut l).await.unwrap();
+            if let Some(d) = l.trim_end().strip_prefix("data:") {
+                return serde_json::from_str::<Value>(d.trim_start()).unwrap();
+            }
+        }
+    })
+    .await
+    .expect("watchdog message timed out");
+    assert_eq!(msg_json["text"], "hello watchdog");
+
+    // 4. A second watchdog of the same `(to, kind)` supersedes the first connection cleanly.
+    let mut sse2 = TcpStream::connect(addr).await.unwrap();
+    sse2.write_all(get1.as_bytes()).await.unwrap();
+    let mut r2 = BufReader::new(sse2);
+    loop {
+        let mut l = String::new();
+        r2.read_line(&mut l).await.unwrap();
+        if l == "\r\n" {
+            break;
+        }
+    }
+    let mut saw_superseded = false;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let mut l = String::new();
+            let n = r1.read_line(&mut l).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            if l.trim() == "event: superseded" {
+                saw_superseded = true;
+            }
+        }
+    })
+    .await
+    .expect("superseded event timed out");
+    assert!(saw_superseded, "older watchdog stream must receive event: superseded");
+
+    // 5. Dropping the second watchdog unregisters `claude:sess-b`.
+    drop(r2);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (st, peers_after) = req(addr, "GET", "/v1/messages/peers?limit=20", &[], None).await;
+    assert_eq!(st, 200);
+    let pb2 = peers_after["peers"].as_array().unwrap().iter().find(|p| p["key"] == "claude:sess-b").unwrap();
+    assert_ne!(pb2["channel"], "watchdog");
+
+    // 6. Turn-0 watchdog session (not yet written to disk / unknown to Engine) surfaces in peers
+    //    and receives messages via `cwd:` routing immediately.
+    let mut sse_t0 = TcpStream::connect(addr).await.unwrap();
+    let get_t0 = format!(
+        "GET /v1/messages/stream?to=omp:turn0-xyz&watchdog=omp_ext&cwd=%2Fwork%2Fturn0 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        addr.port()
+    );
+    sse_t0.write_all(get_t0.as_bytes()).await.unwrap();
+    let mut rt0 = BufReader::new(sse_t0);
+    loop {
+        let mut l = String::new();
+        rt0.read_line(&mut l).await.unwrap();
+        if l == "\r\n" {
+            break;
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let mut l = String::new();
+            rt0.read_line(&mut l).await.unwrap();
+            if l.trim_end().starts_with("data:") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("turn0 ready timed out");
+
+    let (st, peers_t0) = req(addr, "GET", "/v1/messages/peers?cwd=/work/turn0&limit=10", &[], None).await;
+    assert_eq!(st, 200);
+    let p_t0 = peers_t0["peers"].as_array().unwrap().iter().find(|p| p["key"] == "omp:turn0-xyz").unwrap();
+    assert_eq!(p_t0["channel"], "watchdog");
+    assert_eq!(p_t0["terminal"], "omp_ext");
+
+    let (st, sent_t0) = req(
+        addr,
+        "POST",
+        "/v1/messages",
+        WRITE,
+        Some(&json!({"to":"cwd:/work/turn0","from":"claude:sess-a","text":"hello turn0","deliver":"auto"})),
+    )
+    .await;
+    assert_eq!(st, 200, "{sent_t0}");
+    assert_eq!(sent_t0["target"]["key"], "omp:turn0-xyz");
+    assert_eq!(sent_t0["delivery_channel"], "watchdog");
+
+    let t0_msg = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let mut l = String::new();
+            rt0.read_line(&mut l).await.unwrap();
+            if let Some(d) = l.trim_end().strip_prefix("data:") {
+                return serde_json::from_str::<Value>(d.trim_start()).unwrap();
+            }
+        }
+    })
+    .await
+    .expect("turn0 message timed out");
+    assert_eq!(t0_msg["text"], "hello turn0");
 }

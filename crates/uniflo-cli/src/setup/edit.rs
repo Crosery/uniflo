@@ -320,15 +320,11 @@ pub fn probe_toml_info(text: &str) -> Option<ProbeResult> {
     })
 }
 
-/// The optional cross-agent message pull hook command for a given harness (`uniflo setup --message`).
-pub fn message_hook_command_for(bin: &str, harness: &str) -> String {
-    format!("{} message hook --harness {harness} 2>/dev/null || true", uniflo_core::resume::sh_quote(bin))
-}
-
-/// The optional Claude Code message pull hook command (backward-compatible test helper).
-#[cfg(test)]
-pub fn message_hook_command(bin: &str) -> String {
-    message_hook_command_for(bin, "claude")
+/// The optional Claude Code `asyncRewake` background watchdog hook command (`uniflo setup --message`).
+/// Note: intentionally does NOT append `|| true` because exit code `2` signals Claude Code to re-wake;
+/// `uniflo message wait --rewake` itself guarantees exit code `0` on timeout, superseding, or offline daemon.
+pub fn rewake_hook_command_for(bin: &str, harness: &str) -> String {
+    format!("{} message wait --rewake --harness {harness} --timeout 540", uniflo_core::resume::sh_quote(bin))
 }
 
 /// The SessionStart context hook command for a given harness (`uniflo setup --hook`).
@@ -342,7 +338,11 @@ pub fn context_hook_command_for(bin: &str, harness: &str) -> String {
     )
 }
 
-fn is_our_message_cmd(c: &str) -> bool {
+fn is_our_rewake_cmd(c: &str) -> bool {
+    c.contains(" message wait ") && c.contains("--rewake") && c.split(" message wait ").next().is_some_and(is_uniflo)
+}
+
+fn is_our_legacy_message_cmd(c: &str) -> bool {
     c.contains(" message hook ") && c.split(" message hook ").next().is_some_and(is_uniflo)
 }
 
@@ -350,161 +350,49 @@ fn is_our_context_cmd(c: &str) -> bool {
     c.contains(" context --cwd ") && c.split(" context ").next().is_some_and(is_uniflo)
 }
 
-fn is_our_message_hook(h: &Value) -> bool {
-    h["command"].as_str().is_some_and(is_our_message_cmd) && (h.get("type").is_none() || h["type"] == "command")
+fn is_our_rewake_hook(h: &Value) -> bool {
+    h["command"].as_str().is_some_and(is_our_rewake_cmd) && (h.get("type").is_none() || h["type"] == "command")
+}
+
+fn is_our_legacy_message_hook(h: &Value) -> bool {
+    h["command"].as_str().is_some_and(is_our_legacy_message_cmd) && (h.get("type").is_none() || h["type"] == "command")
 }
 
 fn is_our_context_hook(h: &Value) -> bool {
     h["command"].as_str().is_some_and(is_our_context_cmd) && (h.get("type").is_none() || h["type"] == "command")
 }
 
-#[cfg(test)]
-const MESSAGE_HOOK_EVENTS: [&str; 2] = ["PostToolUse", "UserPromptSubmit"];
-
-/// Generic multi-harness hook installer supporting Claude, Gemini, Antigravity, and Reasonix JSON schemas.
-pub fn multi_hooks_set(
-    text: Option<&str>,
-    format: HookFormat,
-    events: &[&str],
-    command: &str,
-    message: bool,
-) -> Outcome {
-    let is_ours: fn(&Value) -> bool = if message { is_our_message_hook } else { is_our_context_hook };
-    let mut root = match parse_json(text) {
-        Ok(m) => m,
-        Err(e) => return Outcome::Invalid(e),
-    };
-    let mut created = Vec::new();
-    if text.is_none() {
-        created.push("file".to_owned());
-    }
-
-    if format == HookFormat::Antigravity {
-        // Antigravity `~/.gemini/config/hooks.json`: top-level `"uniflo": { PreInvocation: [...], PostToolUse: [...] }`.
-        let mut ns = Map::new();
-        for ev in events {
-            let entry = if *ev == "PostToolUse" || *ev == "PreToolUse" {
-                json!([{ "matcher": ".*", "hooks": [{ "type": "command", "command": command, "timeout": 5 }] }])
-            } else {
-                json!([{ "type": "command", "command": command, "timeout": 5 }])
-            };
-            ns.insert((*ev).to_owned(), entry);
-        }
-        let want = Value::Object(ns);
-        match root.get(NAME) {
-            Some(cur) if cur == &want => return Outcome::Unchanged,
-            Some(cur) if !is_antigravity_ours(cur, is_ours) => return Outcome::Occupied,
-            None => {
-                created.push(NAME.to_owned());
-                root.insert(NAME.to_owned(), want);
-            }
-            Some(_) => {
-                root.insert(NAME.to_owned(), want);
-            }
-        }
-        return Outcome::Write { text: render_json(root, text), created };
-    }
-
-    if !root.contains_key("hooks") {
-        root.insert("hooks".into(), json!({}));
-        created.push("hooks".into());
-    }
-    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
-        return Outcome::Invalid("`hooks` is not an object".into());
-    };
-    let mut changed = false;
-    for ev in events {
-        if !hooks.contains_key(*ev) {
-            hooks.insert((*ev).into(), json!([]));
-            created.push(format!("hooks.{ev}"));
-        }
-        let Some(groups) = hooks.get_mut(*ev).and_then(Value::as_array_mut) else {
-            return Outcome::Invalid(format!("`hooks.{ev}` is not an array"));
-        };
-        match format {
-            HookFormat::Reasonix => {
-                let ours = groups.iter_mut().find(|h| is_ours(h));
-                match ours {
-                    Some(h) if h["command"] == command => {}
-                    Some(h) => {
-                        h["command"] = json!(command);
-                        changed = true;
-                    }
-                    None => {
-                        groups.push(json!({ "match": "*", "command": command }));
-                        changed = true;
-                    }
-                }
-            }
-            HookFormat::Gemini => {
-                let hook_name = if message { "uniflo-message" } else { "uniflo-context" };
-                let ours = groups
-                    .iter_mut()
-                    .filter_map(|g| g.get_mut("hooks").and_then(Value::as_array_mut))
-                    .flat_map(|hs| hs.iter_mut())
-                    .find(|h| is_ours(h));
-                match ours {
-                    Some(h) if h["command"] == command => {}
-                    Some(h) => {
-                        h["command"] = json!(command);
-                        changed = true;
-                    }
-                    None => {
-                        groups.push(json!({
-                            "matcher": "",
-                            "hooks": [{ "name": hook_name, "type": "command", "command": command }]
-                        }));
-                        changed = true;
-                    }
-                }
-            }
-            HookFormat::Claude => {
-                let ours = groups
-                    .iter_mut()
-                    .filter_map(|g| g.get_mut("hooks").and_then(Value::as_array_mut))
-                    .flat_map(|hs| hs.iter_mut())
-                    .find(|h| is_ours(h));
-                match ours {
-                    Some(h) if h["command"] == command => {}
-                    Some(h) => {
-                        h["command"] = json!(command);
-                        changed = true;
-                    }
-                    None => {
-                        groups.push(json!({ "hooks": [{ "type": "command", "command": command }] }));
-                        changed = true;
-                    }
-                }
-            }
-            HookFormat::Antigravity => unreachable!(),
-        }
-    }
-    if !changed {
-        return Outcome::Unchanged;
-    }
-    Outcome::Write { text: render_json(root, text), created }
+fn is_antigravity_legacy_ours(v: &Value) -> bool {
+    let Some(obj) = v.as_object() else { return false };
+    !obj.is_empty()
+        && obj.values().all(|arr| {
+            arr.as_array().is_some_and(|items| {
+                !items.is_empty()
+                    && items.iter().all(|item| {
+                        is_our_legacy_message_hook(item)
+                            || item
+                                .get("hooks")
+                                .and_then(Value::as_array)
+                                .is_some_and(|hs| !hs.is_empty() && hs.iter().all(is_our_legacy_message_hook))
+                    })
+            })
+        })
 }
 
-/// Symmetric removal for [`multi_hooks_set`], preserving all user hooks and sibling hook types.
-pub fn multi_hooks_remove(
-    text: Option<&str>,
-    format: HookFormat,
-    events: &[&str],
-    created: &[String],
-    message: bool,
-) -> Outcome {
+/// Cleanup-only migration: remove obsolete `uniflo message hook` pull hooks left by versions ≤ 0.2.12,
+/// preserving all user hooks, SessionStart context hooks, and `asyncRewake` watchdog hooks.
+pub fn legacy_message_hooks_remove(text: Option<&str>, format: &str, events: &[&str], created: &[String]) -> Outcome {
     let Some(t) = text else { return Outcome::Unchanged };
-    let is_ours: fn(&Value) -> bool = if message { is_our_message_hook } else { is_our_context_hook };
     let mut root = match parse_json(Some(t)) {
         Ok(m) => m,
         Err(e) => return Outcome::Invalid(e),
     };
     let had = |k: &str| created.iter().any(|c| c == k);
 
-    if format == HookFormat::Antigravity {
+    if format == "antigravity" {
         match root.get(NAME) {
             None => return Outcome::Unchanged,
-            Some(v) if !is_antigravity_ours(v, is_ours) => return Outcome::Occupied,
+            Some(v) if !is_antigravity_legacy_ours(v) => return Outcome::Occupied,
             Some(_) => {
                 root.shift_remove(NAME);
             }
@@ -519,15 +407,15 @@ pub fn multi_hooks_remove(
     let mut removed = false;
     for ev in events {
         let Some(groups) = hooks.get_mut(*ev).and_then(Value::as_array_mut) else { continue };
-        if format == HookFormat::Reasonix {
+        if format == "reasonix" {
             let n = groups.len();
-            groups.retain(|h| !is_ours(h));
+            groups.retain(|h| !is_our_legacy_message_hook(h));
             removed |= groups.len() < n;
         } else {
             groups.retain_mut(|g| {
                 let Some(hs) = g.get_mut("hooks").and_then(Value::as_array_mut) else { return true };
                 let n = hs.len();
-                hs.retain(|h| !is_ours(h));
+                hs.retain(|h| !is_our_legacy_message_hook(h));
                 removed |= hs.len() < n;
                 !(hs.is_empty() && n > 0)
             });
@@ -549,35 +437,231 @@ pub fn multi_hooks_remove(
     Outcome::Write { text, created: Vec::new() }
 }
 
-fn is_antigravity_ours(v: &Value, is_ours: fn(&Value) -> bool) -> bool {
-    let Some(obj) = v.as_object() else { return false };
-    !obj.is_empty()
-        && obj.values().all(|arr| {
-            arr.as_array().is_some_and(|items| {
-                !items.is_empty()
-                    && items.iter().all(|item| {
-                        is_ours(item)
-                            || item
-                                .get("hooks")
-                                .and_then(Value::as_array)
-                                .is_some_and(|hs| !hs.is_empty() && hs.iter().all(is_ours))
-                    })
-            })
-        })
+/// Add or refresh Uniflo's asynchronous re-wake watchdog hooks (`asyncRewake: true`) in Claude-format settings.
+pub fn rewake_hooks_set(text: Option<&str>, events: &[&str], command: &str) -> Outcome {
+    let mut root = match parse_json(text) {
+        Ok(m) => m,
+        Err(e) => return Outcome::Invalid(e),
+    };
+    let mut created = Vec::new();
+    if text.is_none() {
+        created.push("file".to_owned());
+    }
+    if !root.contains_key("hooks") {
+        root.insert("hooks".into(), json!({}));
+        created.push("hooks".into());
+    }
+    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return Outcome::Invalid("`hooks` is not an object".into());
+    };
+    let want = json!({
+        "type": "command",
+        "command": command,
+        "asyncRewake": true,
+        "timeout": 600,
+    });
+    let mut changed = false;
+    for ev in events {
+        if !hooks.contains_key(*ev) {
+            hooks.insert((*ev).into(), json!([]));
+            created.push(format!("hooks.{ev}"));
+        }
+        let Some(groups) = hooks.get_mut(*ev).and_then(Value::as_array_mut) else {
+            return Outcome::Invalid(format!("`hooks.{ev}` is not an array"));
+        };
+        let ours = groups
+            .iter_mut()
+            .filter_map(|g| g.get_mut("hooks").and_then(Value::as_array_mut))
+            .flat_map(|hs| hs.iter_mut())
+            .find(|h| is_our_rewake_hook(h));
+        match ours {
+            Some(h) if *h == want => {}
+            Some(h) => {
+                *h = want.clone();
+                changed = true;
+            }
+            None => {
+                groups.push(json!({ "hooks": [want.clone()] }));
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return Outcome::Unchanged;
+    }
+    Outcome::Write { text: render_json(root, text), created }
 }
 
-/// Add or refresh Uniflo's optional cross-agent message hook in `hooks.PostToolUse` and
-/// `hooks.UserPromptSubmit` of Claude's `settings.json`.
-#[cfg(test)]
-pub fn message_hooks_set(text: Option<&str>, command: &str) -> Outcome {
-    multi_hooks_set(text, HookFormat::Claude, &MESSAGE_HOOK_EVENTS, command, true)
+/// Remove only Uniflo's `asyncRewake` hooks, preserving all user hooks, context hooks, and pull hooks.
+pub fn rewake_hooks_remove(text: Option<&str>, events: &[&str], created: &[String]) -> Outcome {
+    let Some(t) = text else { return Outcome::Unchanged };
+    let mut root = match parse_json(Some(t)) {
+        Ok(m) => m,
+        Err(e) => return Outcome::Invalid(e),
+    };
+    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return Outcome::Unchanged;
+    };
+    let mut removed = false;
+    for ev in events {
+        let Some(groups) = hooks.get_mut(*ev).and_then(Value::as_array_mut) else { continue };
+        groups.retain_mut(|g| {
+            let Some(hs) = g.get_mut("hooks").and_then(Value::as_array_mut) else { return true };
+            let n = hs.len();
+            hs.retain(|h| !is_our_rewake_hook(h));
+            removed |= hs.len() < n;
+            !(hs.is_empty() && n > 0)
+        });
+    }
+    if !removed {
+        return Outcome::Unchanged;
+    }
+    let had = |k: &str| created.iter().any(|c| c == k);
+    for ev in events {
+        let key = format!("hooks.{ev}");
+        if had(&key) && hooks.get(*ev).and_then(Value::as_array).is_some_and(Vec::is_empty) {
+            hooks.shift_remove(*ev);
+        }
+    }
+    if had("hooks") && hooks.is_empty() {
+        root.shift_remove("hooks");
+    }
+    let text = if root.is_empty() && had("file") { String::new() } else { render_json(root, Some(t)) };
+    Outcome::Write { text, created: Vec::new() }
 }
 
-/// Remove only Uniflo's optional message hooks from Claude's `settings.json`, leaving user hooks
-/// and `SessionStart` untouched.
-#[cfg(test)]
-pub fn message_hooks_remove(text: Option<&str>, created: &[String]) -> Outcome {
-    multi_hooks_remove(text, HookFormat::Claude, &MESSAGE_HOOK_EVENTS, created, true)
+/// Generic multi-harness SessionStart context hook installer supporting Claude, Gemini, and Reasonix JSON schemas.
+pub fn multi_hooks_set(text: Option<&str>, format: HookFormat, events: &[&str], command: &str) -> Outcome {
+    let mut root = match parse_json(text) {
+        Ok(m) => m,
+        Err(e) => return Outcome::Invalid(e),
+    };
+    let mut created = Vec::new();
+    if text.is_none() {
+        created.push("file".to_owned());
+    }
+
+    if !root.contains_key("hooks") {
+        root.insert("hooks".into(), json!({}));
+        created.push("hooks".into());
+    }
+    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return Outcome::Invalid("`hooks` is not an object".into());
+    };
+    let mut changed = false;
+    for ev in events {
+        if !hooks.contains_key(*ev) {
+            hooks.insert((*ev).into(), json!([]));
+            created.push(format!("hooks.{ev}"));
+        }
+        let Some(groups) = hooks.get_mut(*ev).and_then(Value::as_array_mut) else {
+            return Outcome::Invalid(format!("`hooks.{ev}` is not an array"));
+        };
+        match format {
+            HookFormat::Reasonix => {
+                let ours = groups.iter_mut().find(|h| is_our_context_hook(h));
+                match ours {
+                    Some(h) if h["command"] == command => {}
+                    Some(h) => {
+                        h["command"] = json!(command);
+                        changed = true;
+                    }
+                    None => {
+                        groups.push(json!({ "match": "*", "command": command }));
+                        changed = true;
+                    }
+                }
+            }
+            HookFormat::Gemini => {
+                let ours = groups
+                    .iter_mut()
+                    .filter_map(|g| g.get_mut("hooks").and_then(Value::as_array_mut))
+                    .flat_map(|hs| hs.iter_mut())
+                    .find(|h| is_our_context_hook(h));
+                match ours {
+                    Some(h) if h["command"] == command => {}
+                    Some(h) => {
+                        h["command"] = json!(command);
+                        changed = true;
+                    }
+                    None => {
+                        groups.push(json!({
+                            "matcher": "",
+                            "hooks": [{ "name": "uniflo-context", "type": "command", "command": command }]
+                        }));
+                        changed = true;
+                    }
+                }
+            }
+            HookFormat::Claude => {
+                let ours = groups
+                    .iter_mut()
+                    .filter_map(|g| g.get_mut("hooks").and_then(Value::as_array_mut))
+                    .flat_map(|hs| hs.iter_mut())
+                    .find(|h| is_our_context_hook(h));
+                match ours {
+                    Some(h) if h["command"] == command => {}
+                    Some(h) => {
+                        h["command"] = json!(command);
+                        changed = true;
+                    }
+                    None => {
+                        groups.push(json!({ "hooks": [{ "type": "command", "command": command }] }));
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    if !changed {
+        return Outcome::Unchanged;
+    }
+    Outcome::Write { text: render_json(root, text), created }
+}
+
+/// Symmetric removal for [`multi_hooks_set`], preserving all user hooks and sibling hook types.
+pub fn multi_hooks_remove(text: Option<&str>, format: HookFormat, events: &[&str], created: &[String]) -> Outcome {
+    let Some(t) = text else { return Outcome::Unchanged };
+    let mut root = match parse_json(Some(t)) {
+        Ok(m) => m,
+        Err(e) => return Outcome::Invalid(e),
+    };
+    let had = |k: &str| created.iter().any(|c| c == k);
+
+    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return Outcome::Unchanged;
+    };
+    let mut removed = false;
+    for ev in events {
+        let Some(groups) = hooks.get_mut(*ev).and_then(Value::as_array_mut) else { continue };
+        if format == HookFormat::Reasonix {
+            let n = groups.len();
+            groups.retain(|h| !is_our_context_hook(h));
+            removed |= groups.len() < n;
+        } else {
+            groups.retain_mut(|g| {
+                let Some(hs) = g.get_mut("hooks").and_then(Value::as_array_mut) else { return true };
+                let n = hs.len();
+                hs.retain(|h| !is_our_context_hook(h));
+                removed |= hs.len() < n;
+                !(hs.is_empty() && n > 0)
+            });
+        }
+    }
+    if !removed {
+        return Outcome::Unchanged;
+    }
+    for ev in events {
+        let key = format!("hooks.{ev}");
+        if had(&key) && hooks.get(*ev).and_then(Value::as_array).is_some_and(Vec::is_empty) {
+            hooks.shift_remove(*ev);
+        }
+    }
+    if had("hooks") && hooks.is_empty() {
+        root.shift_remove("hooks");
+    }
+    let text = if root.is_empty() && had("file") { String::new() } else { render_json(root, Some(t)) };
+    Outcome::Write { text, created: Vec::new() }
 }
 
 /// The SessionStart hook command Uniflo adds to Claude Code.
@@ -830,18 +914,38 @@ mod tests {
     }
 
     #[test]
-    fn optional_message_hooks_preserve_session_start_and_user_hooks() {
-        let before = r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"'/opt/bin/uniflo' context --cwd \"$CLAUDE_PROJECT_DIR\" --limit 5 --since 14d 2>/dev/null || true"}]}],"PostToolUse":[{"hooks":[{"type":"command","command":"echo user"}]}]}}"#;
-        let cmd = message_hook_command("/opt/bin/uniflo");
-        assert!(cmd.contains("message hook --harness claude"));
-        let Outcome::Write { text, created } = message_hooks_set(Some(before), &cmd) else { panic!() };
-        assert_eq!(created, ["hooks.UserPromptSubmit"]);
-        assert_eq!(message_hooks_set(Some(&text), &cmd), Outcome::Unchanged);
+    fn rewake_hooks_coexist_with_context_and_user_hooks() {
+        let before = r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"'/opt/bin/uniflo' context --cwd \"$CLAUDE_PROJECT_DIR\" --limit 5 --since 14d 2>/dev/null || true"}]}],"Stop":[{"hooks":[{"type":"command","command":"echo user-stop"}]}]}}"#;
+        let cmd = rewake_hook_command_for("/opt/bin/uniflo", "claude");
+        assert!(cmd.contains("message wait --rewake --harness claude --timeout 540"));
+        let Outcome::Write { text, created } = rewake_hooks_set(Some(before), &["SessionStart", "Stop"], &cmd) else {
+            panic!()
+        };
+        assert!(created.is_empty());
+        assert_eq!(rewake_hooks_set(Some(&text), &["SessionStart", "Stop"], &cmd), Outcome::Unchanged);
         let v: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(v["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
-        assert_eq!(v["hooks"]["PostToolUse"].as_array().unwrap().len(), 2);
-        assert_eq!(v["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
-        let Outcome::Write { text: back, .. } = message_hooks_remove(Some(&text), &created) else { panic!() };
+        assert_eq!(v["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
+        assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        let ss_rewake = &v["hooks"]["SessionStart"][1]["hooks"][0];
+        assert_eq!(ss_rewake["command"], cmd);
+        assert_eq!(ss_rewake["asyncRewake"], true);
+        assert_eq!(ss_rewake["timeout"], 600);
+        // Updating binary path updates only our rewake entry in place.
+        let moved = rewake_hook_command_for("/moved/uniflo", "claude");
+        let Outcome::Write { text: updated, .. } = rewake_hooks_set(Some(&text), &["SessionStart", "Stop"], &moved)
+        else {
+            panic!()
+        };
+        let vu: Value = serde_json::from_str(&updated).unwrap();
+        assert_eq!(vu["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
+        assert_eq!(vu["hooks"]["SessionStart"][1]["hooks"][0]["command"], moved);
+        assert_eq!(vu["hooks"]["Stop"][1]["hooks"][0]["command"], moved);
+        // Removing rewake hooks restores exact pre-rewake hooks.
+        let Outcome::Write { text: back, .. } =
+            rewake_hooks_remove(Some(&updated), &["SessionStart", "Stop"], &created)
+        else {
+            panic!()
+        };
         assert_eq!(serde_json::from_str::<Value>(&back).unwrap(), serde_json::from_str::<Value>(before).unwrap());
     }
 

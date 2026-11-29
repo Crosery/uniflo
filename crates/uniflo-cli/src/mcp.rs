@@ -1425,10 +1425,11 @@ fn initialize(params: &Value, message: bool) -> Value {
         .to_owned();
     if message {
         instructions.push_str(
-            " Cross-agent messaging (zero-hook active delivery + SSE watchdog) is enabled: \
-             call uniflo_peers first to see your own session key (`self`) and reachable peers with their delivery channels \
-             (herdr/tmux live terminal injection or official headless resume), then call uniflo_send_message(to=<key>, text=..., wait_secs=45) \
-             to deliver, wake an idle peer automatically without hooks, and receive their reply inline in one call. \
+            " Cross-agent messaging (native background watchdog) is enabled: \
+             call uniflo_peers first to see your own session key (`self`) and reachable peers with their watchdog status \
+             (`watchdog` for live zero-input native watchdogs on Claude Code / Pi / omp / Prime / OpenCode / Kilo / MiMoCode / wait --once, or `inbox`), \
+             then call uniflo_send_message(to=<key>, text=..., wait_secs=45) to deliver via native watchdog and receive the peer's reply inline. \
+             Harnesses with background command wakeup (e.g. Antigravity) can run `uniflo message wait --once --timeout 0` as a background command to wake automatically on incoming messages without terminal input. \
              Use uniflo_inbox, uniflo_wait_message, or uniflo_ack_messages to manage messages addressed to you.",
         );
     }
@@ -2052,7 +2053,7 @@ fn tools(message: bool) -> Vec<Value> {
         list.push(tool(
             "uniflo_peers",
             "List reachable peers",
-            "Discover your own session key (`self`) and other reachable local agent sessions with their zero-hook delivery channel (herdr, tmux, resume_wake, inbox). Same-directory and recently active peers appear first. Call this first before messaging another agent.",
+            "Discover your own session key (`self`) and other local agent sessions with their native watchdog status (`watchdog` or `inbox`). Active watchdogs and same-directory peers appear first. Call this first before messaging another agent.",
             json!({
                 "cwd": { "type": "string", "description": "Optional directory filter; omit to list all peers with current directory boosted first" },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 },
@@ -2062,12 +2063,12 @@ fn tools(message: bool) -> Vec<Value> {
         list.push(tool_with(
             "uniflo_send_message",
             "Send message to another session",
-            "Send a message to another local agent session (by key, unique prefix, or cwd:<dir>). By default (`wake: true`), Uniflo actively delivers without hooks via Herdr/tmux live injection or official headless resume; pass `wait_secs` (e.g. 45) to receive the peer's reply inline in one call.",
+            "Send a message to another local agent session (by key, unique prefix, or cwd:<dir>). Delivers live without terminal input when the target has an active native background watchdog (else stores in inbox); pass `wait_secs` (e.g. 45) to receive the peer's reply inline in one call.",
             json!({
                 "to": { "type": "string", "description": "Recipient session key (from uniflo_peers), unique prefix, or cwd:<dir>" },
                 "text": { "type": "string", "description": "Message body (max 64 KiB)" },
                 "from": { "type": "string", "description": "Optional sender session key (auto-detected from process/env when omitted)" },
-                "wake": { "type": "boolean", "default": true, "description": "Actively wake idle peers without hooks (Herdr/tmux live injection -> official headless resume). Set false for inbox-only." },
+                "wake": { "type": "boolean", "default": true, "description": "Deliver through the peer's active native background watchdog when connected (default true). Set false for inbox-only." },
                 "deliver": { "type": "string", "enum": ["auto", "wake", "inbox"], "description": "Explicit delivery mode override (default: auto when wake=true, else inbox)" },
                 "wait_secs": { "type": "integer", "minimum": 1, "maximum": 90, "description": "Wait inline up to this many seconds for the peer's reply and return it directly" },
                 "kind": { "type": "string", "description": "Optional tag (e.g. task, reply, status)" },

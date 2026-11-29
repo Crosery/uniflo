@@ -2,7 +2,7 @@
 
 > `uniflo daemon` 暴露的 HTTP 接口：REST 拿快照，SSE / NDJSON / WebSocket 拿实时流。数据格式见 `docs/schema.md`。
 
-状态：`current` · 更新：2026-11-26
+状态：`current` · 更新：2026-11-29
 
 默认地址 `http://127.0.0.1:7311`。读接口只用 `GET`（和 CORS 预检 `OPTIONS`）；写接口用 `POST` / `DELETE`，必须满足 [写接口](#写接口) 的全部条件。所有成功响应带 `x-uniflo-seq` 头：响应生成时的最新 `seq`，可作为随后订阅的 `since`。
 
@@ -34,10 +34,10 @@
 | `GET /v1/memory` | `cwd`（绝对路径，可用 `~`，可省） | `MemoryFile[]`：agent 记忆与指令文件 `{path, scope, harness, bytes, updated_at}`，范围见 `docs/agents.md#记忆与指令文件`；`cwd` 不是绝对路径 400 |
 | `GET /v1/memory/file` | `path`（必填） | `MemoryContent`：上面能列出的文件之一及其内容（最多 256 KB，超出 `truncated: true`）；其他路径 403，不存在 404 |
 | `GET /v1/messages` | `to`、`peer`、`cwd`、`from`、`unread=true`、`undelivered=true`、`limit`（默认 50，最大 500） | `InboxResponse`：可选跨 Agent 消息收件箱（ADR-0012），返回 `{to?, messages[], unread}`；传 `peer` 时返回发往或来自该会话的双向消息；未挂载消息总线时 503 |
-| `GET /v1/messages/peers` | `pid`（调用方进程 PID）、`self`（显式排除的自身 key）、`cwd`（仅筛选该目录）、`prefer_cwd`（同目录优先置顶）、`limit`（默认 25，最大 100） | `PeersResponse`：按进程树反查调用方自身 `self_key`，按「同目录 → 工作中/近 15 分钟活跃 → 存活空闲 → 历史空闲」列出同事会话及其零 Hook 投递通道（`herdr` / `tmux` / `resume_wake` / `inbox`）与未读数 |
-| `POST /v1/messages` | JSON `SendMessageRequest`：`{to, text, from?, kind?, reply_to?, deliver?, wait_secs?, hop?}` | 写接口。按精确 key、唯一前缀或 `cwd:<目录>`（自动排除 `from` 自身）投递至本地信箱与 SSE 实时流；`deliver="auto"\|"wake"` 时零 Hook 主动投递（优先 Herdr/tmux 活终端直推，其次官方无头原上下文续跑，服务端限制 `hop < 2` 防循环），传 `wait_secs`（1–90）可内联等待并返回对方 `reply`；空正文或超 64 KiB 返回 400，未知目标 404，前缀歧义 409 |
-| `POST /v1/messages/ack` | JSON `AckMessagesRequest`：`{ids?, to?, state?: "delivered"\|"acked"}` | 写接口。将指定消息或目标会话的待处理消息标为 `delivered`（Hook 已拉取）或 `acked`（默认已读），返回 `{updated}` |
-| `GET /v1/messages/stream` | `to`、`peer`、`cwd` | SSE 实时推送流：`id` 为消息 id、`event` 为 `message`、`data` 为 `AgentMessage` JSON，零轮询即时到达 |
+| `GET /v1/messages/peers` | `pid`（调用方进程 PID）、`self`（显式排除的自身 key）、`cwd`（仅筛选该目录）、`prefer_cwd`（同目录优先置顶）、`limit`（默认 25，最大 100） | `PeersResponse`：按进程树反查调用方自身 `self_key`，按「原生看门狗在线（同目录优先）→ 同目录近期 → 工作中/近 15 分钟活跃 → 存活空闲 → 历史空闲」列出同事会话及其投递通道（`watchdog` / `inbox`）与未读数；已挂载原生看门狗但尚未落盘的 Turn-0 新会话也会立即出现 |
+| `POST /v1/messages` | JSON `SendMessageRequest`：`{to, text, from?, kind?, reply_to?, deliver?, wait_secs?, hop?}` | 写接口。按精确 key、唯一前缀或 `cwd:<目录>`（自动排除 `from` 自身，未落盘的 Turn-0 看门狗会话也可命中）投递至本地信箱与 SSE 实时流；`deliver="auto"\|"wake"` 时仅经原生后台看门狗投递（`delivery_channel="watchdog"`，零 PTY input、不依赖特定终端、不拉起无头子进程），未挂看门狗则仅入收件箱（`inbox`），服务端限制 `hop < 2` 防循环，传 `wait_secs`（1–90）可内联等待并返回对方 `reply`；空正文或超 64 KiB 返回 400，未知目标 404，前缀歧义 409 |
+| `POST /v1/messages/ack` | JSON `AckMessagesRequest`：`{ids?, to?, state?: "delivered"\|"acked"}` | 写接口。将指定消息或目标会话的待处理消息标为 `delivered`（Hook/看门狗已拉取）或 `acked`（默认已读），返回 `{updated}` |
+| `GET /v1/messages/stream` | `to`、`peer`、`cwd`、`watchdog`（ASCII 字母数字/`_`/`-`，≤ 32 字节） | SSE 实时推送流：`id` 为消息 id、`event` 为 `message`、`data` 为 `AgentMessage` JSON，零轮询即时到达。带 `watchdog=<kind>` 时立即发送 `event: ready` 并将该会话登记为 Layer 0 原生看门狗（同 `(to, kind)` 新连接自动向旧连接发送 `event: superseded` 并结束流，连接断开时 RAII 自动注销）；同时带 `to` 与 `cwd` 时 `cwd` 作为 Turn-0 同事目录元数据登记，不拦截未落盘会话的消息 |
 
 `{key}` 需要 URL 编码（`claude%3A4f1c…`；key 里可能有 `/`，也必须编码）。类型定义见 `docs/schema.md#用量与价格接口的类型`、`docs/schema.md#agent-接入接口的类型`。
 

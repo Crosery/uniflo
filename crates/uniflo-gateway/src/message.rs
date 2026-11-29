@@ -9,12 +9,17 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use futures_util::Stream;
 use serde::Deserialize;
 use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use tokio::sync::oneshot;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
-use uniflo_core::deliver::{DeliveryMode, deliver_message, list_peers};
-use uniflo_core::message::{InboxQuery, MessageError, dir_matches, resolve_target};
+use uniflo_core::deliver::{DeliveryMode, deliver_message_with_context, deliver_to_watchdog_session, list_peers};
+use uniflo_core::message::{InboxQuery, MessageError, WatchdogGuard, dir_matches, resolve_target};
 use uniflo_schema::{AckMessagesRequest, SendMessageRequest};
 
 const UNAVAILABLE: &str = "cross-agent message bus is unavailable on this gateway instance";
@@ -75,22 +80,56 @@ pub(crate) async fn send(State(s): State<AppState>, Json(req): Json<SendMessageR
     let mode = DeliveryMode::parse(req.deliver.as_deref());
     let wait_secs = req.wait_secs;
     let hop = req.hop.unwrap_or(0);
+    // Subscribe BEFORE broadcasting so fast native watchdogs cannot reply before we listen.
+    let pre_subs =
+        (mode != DeliveryMode::Inbox && wait_secs.is_some()).then(|| (bus.subscribe(), s.engine.subscribe(None).1));
     let engine = s.engine.clone();
     let bus_send = bus.clone();
-    let mut resp = match tokio::task::spawn_blocking(move || bus_send.send(&engine, req)).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => return map_err(e).into_response(),
-        Err(e) => return ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    if mode != DeliveryMode::Inbox
-        && let Some(target_sess) = s.engine.session_arc(&resp.target.key)
-    {
-        let out =
-            deliver_message(s.engine.clone(), bus.clone(), target_sess, resp.message.clone(), mode, wait_secs, hop)
-                .await;
-        resp.delivery_channel = Some(out.channel);
-        resp.delivery_detail = Some(out.detail);
-        resp.reply = out.reply;
+    let (mut resp, pre_watchdog) =
+        match tokio::task::spawn_blocking(move || bus_send.send_with_watchdog(&engine, req)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return map_err(e).into_response(),
+            Err(e) => return ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
+    if mode != DeliveryMode::Inbox {
+        let out = if let Some(target_sess) = s.engine.session_arc(&resp.target.key) {
+            Some(
+                deliver_message_with_context(
+                    s.engine.clone(),
+                    bus.clone(),
+                    target_sess,
+                    resp.message.clone(),
+                    mode,
+                    wait_secs,
+                    hop,
+                    pre_watchdog,
+                    pre_subs,
+                )
+                .await,
+            )
+        } else if let Some(wd_kind) = pre_watchdog {
+            Some(
+                deliver_to_watchdog_session(
+                    s.engine.clone(),
+                    bus.clone(),
+                    &resp.target.key,
+                    resp.message.clone(),
+                    mode,
+                    wait_secs,
+                    hop,
+                    &wd_kind,
+                    pre_subs,
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        if let Some(out) = out {
+            resp.delivery_channel = Some(out.channel);
+            resp.delivery_detail = Some(out.detail);
+            resp.reply = out.reply;
+        }
     }
     with_seq(&s.engine, Json(resp).into_response())
 }
@@ -160,6 +199,54 @@ pub(crate) struct StreamParams {
     to: Option<String>,
     peer: Option<String>,
     cwd: Option<String>,
+    watchdog: Option<String>,
+}
+
+fn clean_watchdog_kind(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() || s.len() > 32 {
+        return None;
+    }
+    if s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') { Some(s.to_owned()) } else { None }
+}
+
+struct WatchdogSseStream<S> {
+    ready: Option<SseEvent>,
+    guard: Option<WatchdogGuard>,
+    cancel: Option<oneshot::Receiver<()>>,
+    inner: Pin<Box<S>>,
+    done: bool,
+}
+
+impl<S> Stream for WatchdogSseStream<S>
+where
+    S: Stream<Item = Result<SseEvent, Infallible>>,
+{
+    type Item = Result<SseEvent, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.done {
+            return Poll::Ready(None);
+        }
+        if let Some(ev) = self.ready.take() {
+            return Poll::Ready(Some(Ok(ev)));
+        }
+        if let Some(cancel) = self.cancel.as_mut() {
+            match Pin::new(cancel).poll(cx) {
+                Poll::Ready(Ok(())) => {
+                    self.done = true;
+                    self.cancel = None;
+                    self.guard = None;
+                    return Poll::Ready(Some(Ok(SseEvent::default().event("superseded").data("{}"))));
+                }
+                Poll::Ready(Err(_)) => {
+                    self.cancel = None;
+                }
+                Poll::Pending => {}
+            }
+        }
+        self.inner.as_mut().poll_next(cx)
+    }
 }
 
 pub(crate) async fn stream(State(s): State<AppState>, Query(p): Query<StreamParams>) -> Response {
@@ -187,8 +274,24 @@ pub(crate) async fn stream(State(s): State<AppState>, Query(p): Query<StreamPara
         let t = n.trim_end_matches('/');
         if t.is_empty() && n.starts_with('/') { "/".to_owned() } else { t.to_owned() }
     });
-    let engine = s.engine.clone();
+    let watchdog_kind = clean_watchdog_kind(p.watchdog.as_deref());
     let rx = bus.subscribe();
+    let (ready, guard, cancel) = match (watchdog_kind, to_key.as_ref()) {
+        (Some(kind), Some(key)) => {
+            let (g, c) = bus.register_watchdog(key.clone(), kind.clone(), cwd_norm.clone());
+            let data = serde_json::json!({ "watchdog": kind, "to": key }).to_string();
+            (Some(SseEvent::default().event("ready").data(data)), Some(g), Some(c))
+        }
+        (Some(kind), None) => {
+            let data = serde_json::json!({ "watchdog": kind }).to_string();
+            (Some(SseEvent::default().event("ready").data(data)), None, None)
+        }
+        (None, _) => (None, None, None),
+    };
+    let engine = s.engine.clone();
+    // When `to` or `peer` is specified, `cwd` acts as Turn-0 peer metadata for watchdog registration
+    // rather than an extra event filter that would drop messages before the transcript exists on disk.
+    let filter_cwd = if to_key.is_none() && peer_key.is_none() { cwd_norm } else { None };
     let st = BroadcastStream::new(rx).filter_map(move |item| {
         let msg = item.ok()?;
         if let Some(ref want) = to_key
@@ -202,7 +305,7 @@ pub(crate) async fn stream(State(s): State<AppState>, Query(p): Query<StreamPara
         {
             return None;
         }
-        if let Some(ref want_cwd) = cwd_norm {
+        if let Some(ref want_cwd) = filter_cwd {
             let ok = engine
                 .session_arc(&msg.to)
                 .and_then(|sess| sess.cwd.clone())
@@ -214,5 +317,6 @@ pub(crate) async fn stream(State(s): State<AppState>, Query(p): Query<StreamPara
         let data = serde_json::to_string(&*msg).unwrap_or_default();
         Some(Ok::<_, Infallible>(SseEvent::default().id(msg.id.clone()).event("message").data(data)))
     });
-    Sse::new(st).keep_alive(KeepAlive::default()).into_response()
+    let wrapped = WatchdogSseStream { ready, guard, cancel, inner: Box::pin(st), done: false };
+    Sse::new(wrapped).keep_alive(KeepAlive::default()).into_response()
 }

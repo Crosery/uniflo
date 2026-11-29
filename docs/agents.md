@@ -2,7 +2,7 @@
 
 > 让 agent 直接查询本机所有会话：stdio MCP 服务器 `uniflo mcp`、随二进制分发的 Skill、一条命令全局接入的 `uniflo setup`，以及恢复会话、记忆与指令文件、接力上下文。
 
-状态：`current` · 更新：2026-11-26
+状态：`current` · 更新：2026-11-29
 
 同一能力有三个入口：REST（`docs/api.md`）、CLI `--json`、MCP `structuredContent`（工具参数传 `structured: true` 才带）。MCP 工具内部就是对网关 REST 路由的 `GET`，所以三者的数值与 id 一致（`crates/uniflo-cli/tests/agent.rs` 的 `mcp_cli_and_rest_agree` 逐项比对）。浮点也逐位一致：`serde_json` 开启了 `float_roundtrip`，响应解析后再输出不会改动最后一位。唯一会随时间变的是全文检索的 `score`：它带最近活动加权，隔一段时间再查会略有变化，比对时去掉它。
 
@@ -135,17 +135,14 @@
 
 遵循 [ADR-0012](decisions/ADR-0012-可选跨Agent消息总线.md)，默认 `uniflo setup` 与 `uniflo mcp` 仍为纯只读（仅暴露 10 个工具，不写消息 hook）。仅在用户显式启用 `uniflo setup --message`（或在交互提问/新功能提示中确认开启）时：
 
-- **全 MCP 进程级 SSE 看门狗（21 个 MCP harness 通用）**：每个 agent 启动时都会拉起 `uniflo mcp --message` 随进程同生共死；进程内置后台线程按当前工作目录直连守护进程 `/v1/messages/stream`（零轮询 SSE）：
-  - 新消息到达时毫秒级推送 JSON-RPC `notifications/message` 与 `notifications/resources/updated`（资源 `uniflo://inbox`）；
-  - 在任意 `uniflo_*` 工具返回尾部自动附带 `<uniflo-messages>…</uniflo-messages>` 并标记 `delivered`；
-  - 额外暴露 4 个工具：`uniflo_send_message`、`uniflo_inbox`、`uniflo_ack_messages`、`uniflo_wait_message`（阻塞在 SSE 看门狗上，收到回复毫秒级唤醒）。
-- **全量原生静默拉取 Hook（10 个支持 Hook 的 harness）**：自动按各家真实格式写入静默拉取命令 `<uniflo> message hook --harness <id> 2>/dev/null || true`：
-  - Claude 风格（`hooks.{PostToolUse,UserPromptSubmit}`）：`claude`（`~/.claude/settings.json`）、`codex`（`~/.codex/hooks.json`）、`codebuddy`（`~/.codebuddy/settings.json`）、`qoder`（`~/.qoder/settings.json`）、`workbuddy`（`~/.workbuddy/settings.json`）、`commandcode`（`~/.commandcode/settings.json`）、`devin`（`~/.config/devin/config.json`）；
-  - Gemini 风格（`hooks.{AfterTool,BeforeAgent}`）：`gemini`（`~/.gemini/settings.json`）；
-  - Antigravity 独立命名空间（`uniflo.{PreInvocation,PostToolUse}`）：`antigravity`（`~/.gemini/config/hooks.json`）；
-  - Reasonix 扁平风格（`hooks.{PostToolUse,UserPromptSubmit}`）：`reasonix`（`~/.reasonix/settings.json`）。
-- **Skill 与 CLI 兜底（覆盖剩余全部 harness）**：内置 `SKILL.md` 包含 `uniflo message send|inbox|ack|watch` 用法，即使无 MCP / 无原生 Hook 的 harness 也可通过 CLI 与 SSE 实时通信。
-- **对称撤销**：状态记在 `setup.json` 的 `message`、`message_hooks` 与 `seen_features` 字段，关闭 `--message` 或 `--uninstall` 时干净移除，不影响用户自有条目。
+- **原生启动即挂后台看门狗（零 PTY input、活会话 TUI 实时可见）**：
+  - **Pi 家族扩展（`pi`、`omp`、`prime`）**：自动写入 `~/.{pi,omp,prime}/agent/extensions/uniflo-watchdog.ts`（零外部依赖，首行带 `// uniflo-managed-watchdog:` 归属标记），随 harness 启动即连 `/v1/messages/stream?to=<harness>:<sid>&watchdog=<harness>_ext&cwd=<cwd>`；空闲时直调 `pi.sendUserMessage(text)` 立即触发活会话回合，忙碌时降级 `{ deliverAs: "followUp" }`，非交互模式跳过且 unref socket/timer 不拖住退出；
+  - **OpenCode 家族插件（`opencode`、`kilo`、`mimocode`）**：自动写入 `~/.config/opencode/plugins/uniflo-watchdog.js`、`~/.config/kilo/plugin/uniflo-watchdog.js`、`~/.config/mimocode/plugin/uniflo-watchdog.js`（单命名导出 `UnifloWatchdogPlugin` 避免双重实例化，过滤子会话 `parentID`），跟踪主会话 ID 并通过 `client.session.promptAsync()`（按形参个数自动兼容 SDK v1/v2）零 input 实时注入活 TUI；
+  - **Claude Code 后台异步唤醒 Hook（`claude`）**：在 `~/.claude/settings.json` 的 `SessionStart` 与 `Stop` 上写入 `asyncRewake: true`（`timeout: 600`）钩子 `<uniflo> message wait --rewake --harness claude --timeout 540`；空闲活会话收到新消息时输出 `<uniflo-messages>` 至 stderr 并以退出码 2 无感唤醒，回合结束 `Stop` 自动续挂并经服务端 `event: superseded` 顶替旧等待进程（始终仅留 1 个）；超时或守护进程离线静默退出 0，不触发空转循环。
+- **后台命令一次性等待器（`uniflo message wait --once [--timeout 0]`）**：面向支持后台命令完成后自动唤醒模型的 harness（如 Antigravity `run_command` 后台任务），注册 `watchdog=wait_once` 后静默阻塞在 SSE 上，消息到达即向 stdout 输出 `<uniflo-messages>` 并以退出码 0 退出（已写入内置 `SKILL.md` 与 MCP `instructions`）。
+- **MCP 消息工具（21 个 MCP harness 可用）**：`uniflo mcp --message` 额外暴露 5 个工具：`uniflo_peers`、`uniflo_send_message`、`uniflo_inbox`、`uniflo_ack_messages`、`uniflo_wait_message`（阻塞在进程级 SSE 通道上等待回复）。不再安装任何同步拉取 Hook（如 `PostToolUse` / `UserPromptSubmit`），也不做 Herdr/tmux 终端键鼠注入或无头续跑。
+- **Skill 与 CLI**：内置 `SKILL.md` 包含 `uniflo message peers|send|inbox|ack|watch|wait` 用法。
+- **对称撤销**：状态记在 `setup.json` 的 `message`、`rewake_hooks`、`watchdogs` 与 `seen_features` 字段；无 `// uniflo-managed-watchdog:` 标记的用户同名文件标为占用且绝不覆盖/删除，关闭 `--message` 或 `--uninstall` 时按逆序干净移除，不影响用户自有条目。
 
 ### 测试与沙箱
 

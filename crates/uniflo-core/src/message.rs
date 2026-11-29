@@ -14,8 +14,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 use uniflo_schema::{
     AckMessagesRequest, AckMessagesResponse, AgentMessage, InboxResponse, MessageTarget, SendMessageRequest,
     SendMessageResponse, Session, Status,
@@ -146,12 +147,49 @@ impl Store {
     }
 }
 
+/// Snapshot metadata of an active native watchdog subscribed for a session.
+#[derive(Debug, Clone)]
+pub struct ActiveWatchdog {
+    pub kind: String,
+    pub cwd: Option<String>,
+    pub connected_at: i64,
+}
+
+struct WatchdogEntry {
+    id: u64,
+    kind: String,
+    cwd: Option<String>,
+    connected_at: i64,
+    cancel: Option<oneshot::Sender<()>>,
+}
+
+/// RAII handle keeping a live native watchdog registered on [`MessageBus`] until its SSE stream drops.
+pub struct WatchdogGuard {
+    bus: Arc<MessageBus>,
+    key: String,
+    id: u64,
+}
+
+impl Drop for WatchdogGuard {
+    fn drop(&mut self) {
+        let mut map = self.bus.watchdogs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = map.get_mut(&self.key) {
+            list.retain(|e| e.id != self.id);
+            if list.is_empty() {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
 /// Shared local message bus attached to the daemon (lazy disk journal, zero files if unused).
 pub struct MessageBus {
     path: Option<PathBuf>,
     store: RwLock<Store>,
     io_lock: Mutex<()>,
     tx: broadcast::Sender<Arc<AgentMessage>>,
+    watchdogs: Mutex<HashMap<String, Vec<WatchdogEntry>>>,
+    next_watchdog_id: AtomicU64,
 }
 
 impl MessageBus {
@@ -170,7 +208,14 @@ impl MessageBus {
             }
         }
         let (tx, _) = broadcast::channel(BROADCAST_CAP);
-        Ok(Arc::new(MessageBus { path, store: RwLock::new(store), io_lock: Mutex::new(()), tx }))
+        Ok(Arc::new(MessageBus {
+            path,
+            store: RwLock::new(store),
+            io_lock: Mutex::new(()),
+            tx,
+            watchdogs: Mutex::new(HashMap::new()),
+            next_watchdog_id: AtomicU64::new(0),
+        }))
     }
 
     pub fn in_memory() -> Arc<MessageBus> {
@@ -180,6 +225,8 @@ impl MessageBus {
             store: RwLock::new(Store { next_seq: 1, ..Default::default() }),
             io_lock: Mutex::new(()),
             tx,
+            watchdogs: Mutex::new(HashMap::new()),
+            next_watchdog_id: AtomicU64::new(0),
         })
     }
 
@@ -187,8 +234,129 @@ impl MessageBus {
         self.tx.subscribe()
     }
 
+    /// Register a live native watchdog SSE subscriber for `key` (superseding any older subscriber
+    /// of the same `(key, kind)` so hooks/reconnects never accumulate duplicate processes).
+    pub fn register_watchdog(
+        self: &Arc<Self>,
+        key: String,
+        kind: String,
+        cwd: Option<String>,
+    ) -> (WatchdogGuard, oneshot::Receiver<()>) {
+        let id = self.next_watchdog_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = oneshot::channel();
+        let connected_at = now_ms();
+        let mut replaced = Vec::new();
+        {
+            let mut map = self.watchdogs.lock().unwrap_or_else(|e| e.into_inner());
+            let list = map.entry(key.clone()).or_default();
+            let mut keep = Vec::with_capacity(list.len() + 1);
+            for mut entry in list.drain(..) {
+                if entry.kind == kind {
+                    if let Some(c) = entry.cancel.take() {
+                        replaced.push(c);
+                    }
+                } else {
+                    keep.push(entry);
+                }
+            }
+            keep.push(WatchdogEntry { id, kind, cwd, connected_at, cancel: Some(tx) });
+            *list = keep;
+        }
+        for c in replaced {
+            let _ = c.send(());
+        }
+        (WatchdogGuard { bus: Arc::clone(self), key, id }, rx)
+    }
+
+    /// Active native watchdog kind registered for `key`, if any.
+    pub fn active_watchdog(&self, key: &str) -> Option<String> {
+        let map = self.watchdogs.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(key).and_then(|list| list.last()).map(|e| e.kind.clone())
+    }
+
+    /// Snapshot of all sessions currently backed by an active native watchdog (`session_key -> kind`).
+    pub fn active_watchdogs(&self) -> HashMap<String, String> {
+        let map = self.watchdogs.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter().filter_map(|(k, v)| v.last().map(|e| (k.clone(), e.kind.clone()))).collect()
+    }
+
+    /// Detailed snapshot of all active native watchdogs including optional Turn-0 `cwd` metadata.
+    pub fn active_watchdogs_info(&self) -> HashMap<String, ActiveWatchdog> {
+        let map = self.watchdogs.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .filter_map(|(k, v)| {
+                v.last().map(|e| {
+                    (
+                        k.clone(),
+                        ActiveWatchdog { kind: e.kind.clone(), cwd: e.cwd.clone(), connected_at: e.connected_at },
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// Resolve a target against currently connected native watchdogs when the session has not yet
+    /// flushed a transcript file to disk (Turn-0 fresh interactive sessions).
+    fn resolve_watchdog_target(&self, raw: &str, exclude: Option<&str>) -> Option<(String, ActiveWatchdog)> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let info = self.active_watchdogs_info();
+        if let Some(wd) = info.get(raw)
+            && exclude != Some(raw)
+        {
+            return Some((raw.to_owned(), wd.clone()));
+        }
+        if let Some(dir) =
+            raw.strip_prefix("cwd:").or_else(|| (raw.starts_with('/') || raw.starts_with("~/")).then_some(raw))
+        {
+            let norm = normalize_dir(dir);
+            if norm.is_empty() {
+                return None;
+            }
+            let mut matches: Vec<(&String, &ActiveWatchdog)> = info
+                .iter()
+                .filter(|(k, wd)| {
+                    exclude != Some(k.as_str())
+                        && wd.cwd.as_deref().is_some_and(|c| {
+                            dir_matches(c, &norm)
+                                || dir_matches(
+                                    c.strip_prefix("/private").unwrap_or(c),
+                                    norm.strip_prefix("/private").unwrap_or(&norm),
+                                )
+                        })
+                })
+                .collect();
+            matches.sort_by(|a, b| b.1.connected_at.cmp(&a.1.connected_at));
+            return matches.first().map(|(k, wd)| ((*k).clone(), (*wd).clone()));
+        }
+        let prefix_matches: Vec<(&String, &ActiveWatchdog)> = info
+            .iter()
+            .filter(|(k, _)| {
+                exclude != Some(k.as_str())
+                    && (k.starts_with(raw) || k.split_once(':').is_some_and(|(_, id)| id.starts_with(raw)))
+            })
+            .collect();
+        if prefix_matches.len() == 1 {
+            let (k, wd) = prefix_matches[0];
+            return Some((k.clone(), wd.clone()));
+        }
+        None
+    }
+
     /// Resolve `req.to` against live sessions, store the message, persist lazily, and push to subscribers.
     pub fn send(&self, engine: &Engine, req: SendMessageRequest) -> Result<SendMessageResponse, MessageError> {
+        self.send_with_watchdog(engine, req).map(|(resp, _)| resp)
+    }
+
+    /// Like [`Self::send`], also returning the active native watchdog kind snapshotted immediately
+    /// before broadcasting so one-shot watchdogs that exit upon receipt never race with delivery.
+    pub fn send_with_watchdog(
+        &self,
+        engine: &Engine,
+        req: SendMessageRequest,
+    ) -> Result<(SendMessageResponse, Option<String>), MessageError> {
         let text = req.text.trim();
         if text.is_empty() {
             return Err(MessageError::BadRequest("message text must not be empty".into()));
@@ -197,20 +365,50 @@ impl MessageBus {
             return Err(MessageError::BadRequest(format!("message text exceeds {} bytes limit", MAX_MESSAGE_BYTES)));
         }
         let exclude = req.from.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let target_sess = resolve_target_excluding(engine, &req.to, exclude)?;
         let from = exclude.unwrap_or("anonymous").to_owned();
         let kind = req.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
         let reply_to = req.reply_to.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
         let now = now_ms();
 
-        let msg = self.store_message(from, target_sess.key.clone(), req.text, kind, reply_to, now)?;
-        Ok(SendMessageResponse {
-            message: msg,
-            target: build_target(&target_sess),
-            delivery_channel: None,
-            delivery_detail: None,
-            reply: None,
-        })
+        match resolve_target_excluding(engine, &req.to, exclude) {
+            Ok(target_sess) => {
+                let watchdog = self.active_watchdog(&target_sess.key);
+                let msg = self.store_message(from, target_sess.key.clone(), req.text, kind, reply_to, now)?;
+                let resp = SendMessageResponse {
+                    message: msg,
+                    target: build_target(&target_sess, watchdog.as_deref()),
+                    delivery_channel: None,
+                    delivery_detail: None,
+                    reply: None,
+                };
+                Ok((resp, watchdog))
+            }
+            Err(MessageError::NotFound(err)) => {
+                let Some((key, wd)) = self.resolve_watchdog_target(&req.to, exclude) else {
+                    return Err(MessageError::NotFound(err));
+                };
+                let harness = key.split_once(':').map(|(h, _)| h).unwrap_or("unknown").to_owned();
+                let msg = self.store_message(from, key.clone(), req.text, kind, reply_to, now)?;
+                let resp = SendMessageResponse {
+                    message: msg,
+                    target: MessageTarget {
+                        key,
+                        harness,
+                        title: None,
+                        cwd: wd.cwd,
+                        status: Status::Idle,
+                        pid: None,
+                        delivery: "watchdog".into(),
+                        resume_command: None,
+                    },
+                    delivery_channel: None,
+                    delivery_detail: None,
+                    reply: None,
+                };
+                Ok((resp, Some(wd.kind)))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Record a direct reply (e.g. captured from headless wake or live turn completion) onto the bus
@@ -523,12 +721,8 @@ fn resolve_inbox_target(engine: &Engine, raw: &str) -> Result<String, MessageErr
     resolve_target(engine, raw).map(|s| s.key.clone())
 }
 
-fn build_target(sess: &Session) -> MessageTarget {
-    let delivery = match (sess.status, sess.pid.is_some()) {
-        (Status::Work, _) => "hook",
-        (Status::Idle, true) => "pty_or_hook",
-        (Status::Idle, false) => "resume",
-    };
+fn build_target(sess: &Session, watchdog: Option<&str>) -> MessageTarget {
+    let delivery = if watchdog.is_some() { "watchdog" } else { "inbox" };
     let resume_command = resume::resume(sess).command;
     MessageTarget {
         key: sess.key.clone(),
@@ -715,7 +909,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(sent.target.key, "claude:bbb222");
-        assert_eq!(sent.target.delivery, "hook");
+        assert_eq!(sent.target.delivery, "inbox");
         assert!(dir.path().join("messages/log.jsonl").is_file());
 
         // Undelivered inbox sees it.
@@ -807,5 +1001,62 @@ mod tests {
         let conv = bus.inbox(&eng, &InboxQuery { peer: Some("claude:aaa111".into()), ..Default::default() }).unwrap();
         assert_eq!(conv.messages.len(), 2);
         assert_eq!(conv.messages[1].id, reply.id);
+    }
+
+    #[test]
+    fn native_watchdog_registration_supersedes_duplicates_and_cleans_on_drop() {
+        let eng = test_engine();
+        let bus = MessageBus::in_memory();
+        assert!(bus.active_watchdog("claude:aaa111").is_none());
+
+        let (g1, mut rx1) =
+            bus.register_watchdog("claude:aaa111".into(), "claude_rewake".into(), Some("/work/repo".into()));
+        assert_eq!(bus.active_watchdog("claude:aaa111").as_deref(), Some("claude_rewake"));
+
+        // Registering a fresh watchdog of the same (key, kind) supersedes the older one.
+        let (g2, mut rx2) =
+            bus.register_watchdog("claude:aaa111".into(), "claude_rewake".into(), Some("/work/repo".into()));
+        assert!(rx1.try_recv().is_ok(), "older watchdog should receive supersede cancellation");
+        assert!(rx2.try_recv().is_err(), "newer watchdog stays alive");
+
+        // Sending snapshots the active watchdog before broadcasting and sets target.delivery="watchdog".
+        let (sent, pre_wd) = bus
+            .send_with_watchdog(
+                &eng,
+                SendMessageRequest {
+                    to: "claude:aaa111".into(),
+                    from: Some("omp:peer".into()),
+                    text: "hi".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(pre_wd.as_deref(), Some("claude_rewake"));
+        assert_eq!(sent.target.delivery, "watchdog");
+
+        // Turn-0 watchdog session not yet in Engine is still reachable by key and by cwd.
+        let (g_fresh, _rx_fresh) =
+            bus.register_watchdog("pi:fresh-001".into(), "pi_ext".into(), Some("/work/fresh".into()));
+        let (sent_fresh, wd_fresh) = bus
+            .send_with_watchdog(
+                &eng,
+                SendMessageRequest {
+                    to: "cwd:/work/fresh".into(),
+                    from: Some("omp:peer".into()),
+                    text: "turn0".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(sent_fresh.target.key, "pi:fresh-001");
+        assert_eq!(sent_fresh.target.delivery, "watchdog");
+        assert_eq!(wd_fresh.as_deref(), Some("pi_ext"));
+        drop(g_fresh);
+
+        // Dropping the superseded guard does not remove the newer watchdog; dropping the newer one clears it.
+        drop(g1);
+        assert_eq!(bus.active_watchdog("claude:aaa111").as_deref(), Some("claude_rewake"));
+        drop(g2);
+        assert!(bus.active_watchdog("claude:aaa111").is_none());
     }
 }

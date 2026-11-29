@@ -12,6 +12,7 @@
 
 mod edit;
 mod harness;
+mod watchdog;
 
 use crate::i18n::tr;
 use crate::ui;
@@ -19,7 +20,7 @@ use crate::update::{Mark, step};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use edit::Outcome;
-use harness::{Detected, Env, HookFormat, Mcp, Probe, Skill, Spec};
+use harness::{Detected, Env, HookFormat, Mcp, Probe, Skill, Spec, WatchdogKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{BufRead, IsTerminal, Write};
@@ -47,7 +48,7 @@ pub struct SetupArgs {
     /// Also add SessionStart context hooks for supported harnesses (Claude, Codex, Gemini, CodeBuddy, Qoder, WorkBuddy, Reasonix, Devin).
     #[arg(long)]
     pub hook: bool,
-    /// Enable optional cross-agent messaging (per-process SSE watchdog in all MCP harnesses + native silent pull hooks across all hook-capable harnesses; off by default).
+    /// Enable optional cross-agent messaging (native background watchdogs for supported harnesses + MCP message tools; off by default).
     #[arg(long)]
     pub message: bool,
     /// Apply without asking (outside a terminal nothing is written without it).
@@ -137,12 +138,18 @@ pub struct State {
     /// Whether optional cross-agent messaging (`--message`) was opted into (off by default).
     #[serde(default)]
     pub message: bool,
-    /// Legacy single-harness Claude message hook record (kept for backward compatibility).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message_hook: Option<FileRec>,
-    /// Per-harness native message pull hooks (harness id → record).
+    /// Legacy pull-hook records written by versions ≤ 0.2.12; kept for cleanup-only migration.
+    #[serde(rename = "message_hook", default, skip_serializing_if = "Option::is_none")]
+    pub legacy_message_hook: Option<FileRec>,
+    /// Per-harness legacy pull-hook records written by versions ≤ 0.2.12; removed automatically on reload/uninstall.
+    #[serde(rename = "message_hooks", default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub legacy_message_hooks: BTreeMap<String, LegacyHookRec>,
+    /// Per-harness asynchronous re-wake background watchdog hooks (e.g. Claude Code `asyncRewake`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub message_hooks: BTreeMap<String, HookRec>,
+    pub rewake_hooks: BTreeMap<String, HookRec>,
+    /// Per-harness managed in-process native watchdog extensions/plugins (Pi/omp/Prime, OpenCode/Kilo/MiMo).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub watchdogs: BTreeMap<String, WatchdogRec>,
     /// Features already offered to / configured by this user; prevents nagging on routine updates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seen_features: Vec<String>,
@@ -208,6 +215,25 @@ pub struct HookRec {
     pub created: Vec<String>,
 }
 
+/// Legacy pull-hook record from versions ≤ 0.2.12 (`format` kept as string to cover retired formats like `antigravity`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LegacyHookRec {
+    pub harness: String,
+    pub path: String,
+    pub format: String,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub created: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchdogRec {
+    pub harness: String,
+    pub path: String,
+    pub kind: WatchdogKind,
+}
+
 impl State {
     fn load(p: &Path) -> Option<State> {
         serde_json::from_slice(&std::fs::read(p).ok()?).ok()
@@ -241,8 +267,26 @@ impl State {
             || self.skill.is_some()
             || self.hook.is_some()
             || !self.context_hooks.is_empty()
-            || self.message_hook.is_some()
-            || !self.message_hooks.is_empty()
+            || self.legacy_message_hook.is_some()
+            || !self.legacy_message_hooks.is_empty()
+            || !self.rewake_hooks.is_empty()
+            || !self.watchdogs.is_empty()
+    }
+
+    fn all_legacy_message_hook_recs(&self) -> Vec<LegacyHookRec> {
+        let mut out: Vec<LegacyHookRec> = self.legacy_message_hooks.values().cloned().collect();
+        if let Some(h) = &self.legacy_message_hook
+            && !out.iter().any(|r| r.path == h.path)
+        {
+            out.push(LegacyHookRec {
+                harness: "claude".into(),
+                path: h.path.clone(),
+                format: "claude".into(),
+                events: vec!["PostToolUse".into(), "UserPromptSubmit".into()],
+                created: h.created.clone(),
+            });
+        }
+        out
     }
 
     fn all_context_hook_recs(&self) -> Vec<HookRec> {
@@ -255,22 +299,6 @@ impl State {
                 path: h.path.clone(),
                 format: HookFormat::Claude,
                 events: vec!["SessionStart".into()],
-                created: h.created.clone(),
-            });
-        }
-        out
-    }
-
-    fn all_message_hook_recs(&self) -> Vec<HookRec> {
-        let mut out: Vec<HookRec> = self.message_hooks.values().cloned().collect();
-        if let Some(h) = &self.message_hook
-            && !out.iter().any(|r| r.path == h.path)
-        {
-            out.push(HookRec {
-                harness: "claude".into(),
-                path: h.path.clone(),
-                format: HookFormat::Claude,
-                events: vec!["PostToolUse".into(), "UserPromptSubmit".into()],
                 created: h.created.clone(),
             });
         }
@@ -475,17 +503,27 @@ struct HookAction {
     command: String,
 }
 
+struct WatchdogAction {
+    harness: &'static str,
+    path: PathBuf,
+    kind: WatchdogKind,
+    content: String,
+}
+
 struct Plan {
     mode: Mode,
     items: Vec<Item>,
     /// Write SKILL.md here first (some harness gets the Skill).
     skill: Option<PathBuf>,
     context_hooks: Vec<HookAction>,
-    message_hooks: Vec<HookAction>,
-    /// Uninstall / toggle-off: remove these.
+    rewake_hooks: Vec<HookAction>,
+    watchdogs: Vec<WatchdogAction>,
+    /// Uninstall / toggle-off / legacy migration: remove these.
     unskill: Option<PathBuf>,
     uncontext_hooks: Vec<HookRec>,
-    unmessage_hooks: Vec<HookRec>,
+    unlegacy_message_hooks: Vec<LegacyHookRec>,
+    unrewake_hooks: Vec<HookRec>,
+    unwatchdogs: Vec<WatchdogRec>,
     undo: bool,
 }
 
@@ -516,8 +554,10 @@ fn flow(ctx: &Ctx, a: &SetupArgs, tty: bool, input: &mut dyn BufRead, out: &mut 
         st.hook = None;
         st.context_hooks.clear();
         st.message = false;
-        st.message_hook = None;
-        st.message_hooks.clear();
+        st.legacy_message_hook = None;
+        st.legacy_message_hooks.clear();
+        st.rewake_hooks.clear();
+        st.watchdogs.clear();
         st.mode = None;
         st.asked = true;
         st.save(&ctx.state_path)?;
@@ -546,8 +586,11 @@ fn flow(ctx: &Ctx, a: &SetupArgs, tty: bool, input: &mut dyn BufRead, out: &mut 
                     .collect();
                 let hook = st.has_context_hooks();
                 let message = st.message;
-                let refresh = plan(ctx, mode, &active, hook, message, Vec::new());
+                let legacy_hooks = st.all_legacy_message_hook_recs();
+                let refresh = plan(ctx, mode, &active, hook, message, legacy_hooks, Vec::new(), Vec::new());
                 apply(ctx, &refresh, st, &mut std::io::sink())?;
+                st.legacy_message_hook = None;
+                st.legacy_message_hooks.clear();
                 st.binary = Some(ctx.bin.clone());
                 if new_features.is_empty() {
                     st.mark_features_seen();
@@ -558,16 +601,18 @@ fn flow(ctx: &Ctx, a: &SetupArgs, tty: bool, input: &mut dyn BufRead, out: &mut 
                 // Only prompt when a genuinely NEW feature has been shipped since the last setup.
                 if !new_features.is_empty() && tty {
                     if new_features.contains(&FEATURE_MESSAGE) {
-                        let hook_count = active
+                        let wd_count = active
                             .iter()
-                            .filter(|d| d.spec.hooks.is_some_and(|h| !h.message_events.is_empty()))
+                            .filter(|d| {
+                                d.spec.watchdog.is_some() || d.spec.hooks.is_some_and(|h| !h.rewake_events.is_empty())
+                            })
                             .count();
                         let q = tr!(
-                            "发现新功能：跨 Agent 消息与进程看门狗（全部 MCP 绑定 SSE 看门狗 + {hook_count} 个原生静默 Hook）——现在开启吗？",
-                            "New feature: cross-agent messaging & per-process SSE watchdog (all MCP harnesses + {hook_count} native pull hooks). Enable now?"
+                            "发现新功能：跨 Agent 消息与原生后台看门狗（{wd_count} 个原生零 input 看门狗 + MCP 消息工具）——现在开启吗？",
+                            "New feature: cross-agent messaging & native background watchdogs ({wd_count} native zero-input watchdogs + MCP message tools). Enable now?"
                         );
                         if ask_yes(input, out, &q, false) {
-                            let upgrade = plan(ctx, mode, &active, hook, true, Vec::new());
+                            let upgrade = plan(ctx, mode, &active, hook, true, Vec::new(), Vec::new(), Vec::new());
                             apply(ctx, &upgrade, st, out)?;
                             st.message = true;
                         }
@@ -661,9 +706,9 @@ fn flow(ctx: &Ctx, a: &SetupArgs, tty: bool, input: &mut dyn BufRead, out: &mut 
     }
     let ctx_hook_ids: Vec<&str> =
         picked.iter().filter(|d| d.spec.hooks.is_some_and(|h| h.context_event.is_some())).map(|d| d.spec.id).collect();
-    let msg_hook_ids: Vec<&str> = picked
+    let wd_ids: Vec<&str> = picked
         .iter()
-        .filter(|d| d.spec.hooks.is_some_and(|h| !h.message_events.is_empty()))
+        .filter(|d| d.spec.watchdog.is_some() || d.spec.hooks.is_some_and(|h| !h.rewake_events.is_empty()))
         .map(|d| d.spec.id)
         .collect();
     let hook = !ctx_hook_ids.is_empty()
@@ -683,27 +728,36 @@ fn flow(ctx: &Ctx, a: &SetupArgs, tty: bool, input: &mut dyn BufRead, out: &mut 
     let message = a.message
         || (a.reload && state.as_ref().is_some_and(|s| s.message))
         || (interactive
-            && (mode.mcp() || !msg_hook_ids.is_empty())
+            && (mode.mcp() || !wd_ids.is_empty())
             && ask_yes(
                 input,
                 out,
-                &if msg_hook_ids.is_empty() {
+                &if wd_ids.is_empty() {
                     tr!(
-                        "启用可选跨 Agent 消息与进程看门狗（全部 MCP 绑定 SSE 实时看门狗，默认否）？",
-                        "Enable optional cross-agent messaging & per-process SSE watchdog for all MCP harnesses (off by default)?"
+                        "启用可选跨 Agent 消息与看门狗（MCP 消息工具，默认否）？",
+                        "Enable optional cross-agent messaging (MCP message tools, off by default)?"
                     )
                 } else {
                     tr!(
-                        "启用可选跨 Agent 消息与进程看门狗（全部 MCP 绑定 SSE 看门狗 + {} 原生静默拉取 Hook，默认否）？",
-                        "Enable optional cross-agent messaging & per-process SSE watchdog (all MCP + {} native pull hooks, off by default)?",
-                        msg_hook_ids.join(", ")
+                        "启用可选跨 Agent 消息与原生后台看门狗（{} 零 input 后台看门狗 + MCP 消息工具，默认否）？",
+                        "Enable optional cross-agent messaging & native background watchdogs ({} zero-input watchdogs + MCP message tools, off by default)?",
+                        wd_ids.join(", ")
                     )
                 },
                 false,
             ));
-    let old_message_hooks =
-        if !message { state.as_ref().map(State::all_message_hook_recs).unwrap_or_default() } else { Vec::new() };
-    let todo = plan(ctx, mode, &picked, hook, message, old_message_hooks);
+    let old_legacy_hooks = state.as_ref().map(State::all_legacy_message_hook_recs).unwrap_or_default();
+    let old_rewake_hooks = if !message {
+        state.as_ref().map(|s| s.rewake_hooks.values().cloned().collect()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let old_watchdogs = if !message {
+        state.as_ref().map(|s| s.watchdogs.values().cloned().collect()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let todo = plan(ctx, mode, &picked, hook, message, old_legacy_hooks, old_rewake_hooks, old_watchdogs);
     print_plan(ctx, &todo, out)?;
     if !confirmed(a, tty, input, out)? {
         return Ok(());
@@ -713,9 +767,11 @@ fn flow(ctx: &Ctx, a: &SetupArgs, tty: bool, input: &mut dyn BufRead, out: &mut 
     st.asked = true;
     st.mode = Some(mode);
     st.message = message;
+    st.legacy_message_hook = None;
+    st.legacy_message_hooks.clear();
     if !message {
-        st.message_hook = None;
-        st.message_hooks.clear();
+        st.rewake_hooks.clear();
+        st.watchdogs.clear();
     }
     st.mark_features_seen();
     st.binary = Some(ctx.bin.clone());
@@ -940,12 +996,23 @@ fn ask_agents<'a>(input: &mut dyn BufRead, out: &mut dyn Write, detected: &'a [D
 }
 
 /// What connecting `picked` in `mode` takes. Reads (never writes) the files involved.
-fn plan(ctx: &Ctx, mode: Mode, picked: &[&Detected], hook: bool, message: bool, unmessage_hooks: Vec<HookRec>) -> Plan {
+#[allow(clippy::too_many_arguments)]
+fn plan(
+    ctx: &Ctx,
+    mode: Mode,
+    picked: &[&Detected],
+    hook: bool,
+    message: bool,
+    unlegacy_message_hooks: Vec<LegacyHookRec>,
+    unrewake_hooks: Vec<HookRec>,
+    unwatchdogs: Vec<WatchdogRec>,
+) -> Plan {
     let shared = ctx.skill_dir();
     let mut items = Vec::new();
     let mut needs_skill = false;
     let mut context_hooks = Vec::new();
-    let mut message_hooks = Vec::new();
+    let mut rewake_hooks = Vec::new();
+    let mut watchdogs = Vec::new();
     for d in picked {
         let spec = d.spec;
         let mut steps = Vec::new();
@@ -989,15 +1056,23 @@ fn plan(ctx: &Ctx, mode: Mode, picked: &[&Detected], hook: bool, message: bool, 
                     command: edit::context_hook_command_for(&ctx.bin, spec.id),
                 });
             }
-            if message && !h.message_events.is_empty() {
-                message_hooks.push(HookAction {
+            if message && !h.rewake_events.is_empty() {
+                rewake_hooks.push(HookAction {
                     harness: spec.id,
                     path: ctx.env.file(h.file),
                     format: h.format,
-                    events: h.message_events.to_vec(),
-                    command: edit::message_hook_command_for(&ctx.bin, spec.id),
+                    events: h.rewake_events.to_vec(),
+                    command: edit::rewake_hook_command_for(&ctx.bin, spec.id),
                 });
             }
+        }
+        if message && let Some(w) = spec.watchdog {
+            watchdogs.push(WatchdogAction {
+                harness: spec.id,
+                path: ctx.env.file(w.file),
+                kind: w.kind,
+                content: watchdog::render(w.kind, spec.id),
+            });
         }
         items.push(Item { spec, steps });
     }
@@ -1009,10 +1084,13 @@ fn plan(ctx: &Ctx, mode: Mode, picked: &[&Detected], hook: bool, message: bool, 
         items,
         skill,
         context_hooks,
-        message_hooks,
+        rewake_hooks,
+        watchdogs,
         unskill: None,
         uncontext_hooks: Vec::new(),
-        unmessage_hooks,
+        unlegacy_message_hooks,
+        unrewake_hooks,
+        unwatchdogs,
         undo: false,
     }
 }
@@ -1177,10 +1255,13 @@ fn uninstall_plan(ctx: &Ctx, st: &State) -> Plan {
         items,
         skill: None,
         context_hooks: Vec::new(),
-        message_hooks: Vec::new(),
+        rewake_hooks: Vec::new(),
+        watchdogs: Vec::new(),
         unskill: st.skill.as_ref().map(PathBuf::from),
         uncontext_hooks: st.all_context_hook_recs(),
-        unmessage_hooks: st.all_message_hook_recs(),
+        unlegacy_message_hooks: st.all_legacy_message_hook_recs(),
+        unrewake_hooks: st.rewake_hooks.values().cloned().collect(),
+        unwatchdogs: st.watchdogs.values().cloned().collect(),
         undo: true,
     }
 }
@@ -1236,25 +1317,64 @@ fn print_plan(ctx: &Ctx, p: &Plan, out: &mut dyn Write) -> Result<()> {
             )
         )?;
     }
-    for h in &p.message_hooks {
+    for h in &p.rewake_hooks {
         let f = ctx.env.show(&h.path);
         let evs = h.events.join(" / ");
         writeln!(
             out,
             "  {} {}",
-            ui::accent(&format!("{:<16}", format!("msg:{}", h.harness))),
-            tr!("编辑 {f}：{evs} 静默拉取消息（改前备份）", "edit {f}: add {evs} message hook (backed up first)")
+            ui::accent(&format!("{:<16}", format!("rewake:{}", h.harness))),
+            tr!(
+                "编辑 {f}：{evs} 挂后台异步唤醒看门狗（asyncRewake，改前备份）",
+                "edit {f}: add {evs} asyncRewake background watchdog hook (backed up first)"
+            )
         )?;
     }
-    for h in &p.unmessage_hooks {
+    for h in &p.unrewake_hooks {
         let f = ctx.env.show(Path::new(&h.path));
         writeln!(
             out,
             "  {} {}",
-            ui::accent(&format!("{:<16}", format!("msg:{}", h.harness))),
+            ui::accent(&format!("{:<16}", format!("rewake:{}", h.harness))),
             tr!(
-                "编辑 {f}：移除 uniflo 的消息拉取 hook（改前备份）",
-                "edit {f}: remove the uniflo message pull hooks (backed up first)"
+                "编辑 {f}：移除 uniflo 的 asyncRewake 唤醒 hook（改前备份）",
+                "edit {f}: remove the uniflo asyncRewake hooks (backed up first)"
+            )
+        )?;
+    }
+    for h in &p.unlegacy_message_hooks {
+        let f = ctx.env.show(Path::new(&h.path));
+        writeln!(
+            out,
+            "  {} {}",
+            ui::accent(&format!("{:<16}", format!("legacy:{}", h.harness))),
+            tr!(
+                "编辑 {f}：清理旧版拉取 hook（改前备份）",
+                "edit {f}: clean up obsolete legacy pull hook (backed up first)"
+            )
+        )?;
+    }
+    for w in &p.watchdogs {
+        let f = ctx.env.show(&w.path);
+        writeln!(
+            out,
+            "  {} {}",
+            ui::accent(&format!("{:<16}", format!("wd:{}", w.harness))),
+            tr!(
+                "写入 {f}：原生进程内 SSE 实时看门狗插件（零 input）",
+                "write {f}: native in-process SSE watchdog plugin (zero input)"
+            )
+        )?;
+    }
+    for w in &p.unwatchdogs {
+        let f = ctx.env.show(Path::new(&w.path));
+        writeln!(
+            out,
+            "  {} {}",
+            ui::accent(&format!("{:<16}", format!("wd:{}", w.harness))),
+            tr!(
+                "删除 {f}：移除 uniflo 原生看门狗插件（仅当由 Uniflo 管理）",
+                "delete {f}: remove uniflo native watchdog plugin (only if managed by Uniflo)"
             )
         )?;
     }
@@ -1373,7 +1493,7 @@ fn apply(ctx: &Ctx, p: &Plan, st: &mut State, out: &mut dyn Write) -> Result<()>
     }
     for h in &p.context_hooks {
         let text = std::fs::read_to_string(&h.path).ok();
-        match edit::multi_hooks_set(text.as_deref(), h.format, &h.events, &h.command, false) {
+        match edit::multi_hooks_set(text.as_deref(), h.format, &h.events, &h.command) {
             Outcome::Write { text, created } => {
                 let b = edit::write(&h.path, &text, &ctx.stamp)?;
                 st.backups.extend(b.map(|b| b.display().to_string()));
@@ -1417,13 +1537,59 @@ fn apply(ctx: &Ctx, p: &Plan, st: &mut State, out: &mut dyn Write) -> Result<()>
             o => writeln!(out, "{}", step(Mark::Info, &format!("{:<12} {o:?}", format!("hook:{}", h.harness))))?,
         }
     }
-    for h in &p.uncontext_hooks {
+    // Remove hooks in LIFO order (rewake -> legacy message -> context) so whichever hook originally
+    // created `hooks` / the file removes the empty container/file cleanly last.
+    for h in &p.unrewake_hooks {
+        let path = PathBuf::from(&h.path);
+        let text = std::fs::read_to_string(&path).ok();
+        let evs: Vec<&str> = h.events.iter().map(String::as_str).collect();
+        if let Outcome::Write { text, .. } = edit::rewake_hooks_remove(text.as_deref(), &evs, &h.created) {
+            let b =
+                if text.is_empty() { edit::delete(&path, &ctx.stamp)? } else { edit::write(&path, &text, &ctx.stamp)? };
+            st.backups.extend(b.map(|b| b.display().to_string()));
+            writeln!(
+                out,
+                "{}",
+                step(
+                    Mark::Ok,
+                    &format!(
+                        "{:<12} {}",
+                        format!("rewake:{}", h.harness),
+                        tr!("已移除 {}", "removed {}", ctx.env.show(&path))
+                    )
+                )
+            )?;
+        }
+    }
+    for h in &p.unlegacy_message_hooks {
         let path = PathBuf::from(&h.path);
         let text = std::fs::read_to_string(&path).ok();
         let evs: Vec<&str> = h.events.iter().map(String::as_str).collect();
         if let Outcome::Write { text, .. } =
-            edit::multi_hooks_remove(text.as_deref(), h.format, &evs, &h.created, false)
+            edit::legacy_message_hooks_remove(text.as_deref(), &h.format, &evs, &h.created)
         {
+            let b =
+                if text.is_empty() { edit::delete(&path, &ctx.stamp)? } else { edit::write(&path, &text, &ctx.stamp)? };
+            st.backups.extend(b.map(|b| b.display().to_string()));
+            writeln!(
+                out,
+                "{}",
+                step(
+                    Mark::Ok,
+                    &format!(
+                        "{:<12} {}",
+                        format!("legacy:{}", h.harness),
+                        tr!("已清理旧版拉取 hook {}", "cleaned up legacy pull hook {}", ctx.env.show(&path))
+                    )
+                )
+            )?;
+        }
+    }
+    for h in &p.uncontext_hooks {
+        let path = PathBuf::from(&h.path);
+        let text = std::fs::read_to_string(&path).ok();
+        let evs: Vec<&str> = h.events.iter().map(String::as_str).collect();
+        if let Outcome::Write { text, .. } = edit::multi_hooks_remove(text.as_deref(), h.format, &evs, &h.created) {
             let b =
                 if text.is_empty() { edit::delete(&path, &ctx.stamp)? } else { edit::write(&path, &text, &ctx.stamp)? };
             st.backups.extend(b.map(|b| b.display().to_string()));
@@ -1441,21 +1607,18 @@ fn apply(ctx: &Ctx, p: &Plan, st: &mut State, out: &mut dyn Write) -> Result<()>
             )?;
         }
     }
-    for h in &p.message_hooks {
+    for h in &p.rewake_hooks {
         let text = std::fs::read_to_string(&h.path).ok();
-        match edit::multi_hooks_set(text.as_deref(), h.format, &h.events, &h.command, true) {
+        match edit::rewake_hooks_set(text.as_deref(), &h.events, &h.command) {
             Outcome::Write { text, created } => {
                 let b = edit::write(&h.path, &text, &ctx.stamp)?;
                 st.backups.extend(b.map(|b| b.display().to_string()));
                 st.files.push(h.path.display().to_string());
-                let created = match st.message_hooks.get(h.harness) {
+                let created = match st.rewake_hooks.get(h.harness) {
                     Some(old) if created.is_empty() => old.created.clone(),
                     _ => created,
                 };
-                if h.harness == "claude" {
-                    st.message_hook = Some(FileRec { path: h.path.display().to_string(), created: created.clone() });
-                }
-                st.message_hooks.insert(
+                st.rewake_hooks.insert(
                     h.harness.to_owned(),
                     HookRec {
                         harness: h.harness.to_owned(),
@@ -1468,7 +1631,7 @@ fn apply(ctx: &Ctx, p: &Plan, st: &mut State, out: &mut dyn Write) -> Result<()>
                 writeln!(
                     out,
                     "{}",
-                    step(Mark::Ok, &format!("{:<12} {}", format!("msg:{}", h.harness), ctx.env.show(&h.path)))
+                    step(Mark::Ok, &format!("{:<12} {}", format!("rewake:{}", h.harness), ctx.env.show(&h.path)))
                 )?;
             }
             Outcome::Unchanged => {
@@ -1479,36 +1642,91 @@ fn apply(ctx: &Ctx, p: &Plan, st: &mut State, out: &mut dyn Write) -> Result<()>
                     events: h.events.iter().map(|s| (*s).to_owned()).collect(),
                     created: Vec::new(),
                 };
-                if h.harness == "claude" {
-                    st.message_hook
-                        .get_or_insert_with(|| FileRec { path: h.path.display().to_string(), created: Vec::new() });
-                }
-                st.message_hooks.entry(h.harness.to_owned()).or_insert(rec);
+                st.rewake_hooks.entry(h.harness.to_owned()).or_insert(rec);
             }
-            o => writeln!(out, "{}", step(Mark::Info, &format!("{:<12} {o:?}", format!("msg:{}", h.harness))))?,
+            o => writeln!(out, "{}", step(Mark::Info, &format!("{:<12} {o:?}", format!("rewake:{}", h.harness))))?,
         }
     }
-    for h in &p.unmessage_hooks {
-        let path = PathBuf::from(&h.path);
-        let text = std::fs::read_to_string(&path).ok();
-        let evs: Vec<&str> = h.events.iter().map(String::as_str).collect();
-        if let Outcome::Write { text, .. } = edit::multi_hooks_remove(text.as_deref(), h.format, &evs, &h.created, true)
-        {
-            let b =
-                if text.is_empty() { edit::delete(&path, &ctx.stamp)? } else { edit::write(&path, &text, &ctx.stamp)? };
-            st.backups.extend(b.map(|b| b.display().to_string()));
-            writeln!(
-                out,
-                "{}",
-                step(
-                    Mark::Ok,
-                    &format!(
-                        "{:<12} {}",
-                        format!("msg:{}", h.harness),
-                        tr!("已移除 {}", "removed {}", ctx.env.show(&path))
+    for w in &p.watchdogs {
+        let existing = std::fs::read_to_string(&w.path).ok();
+        match watchdog::file_set(existing.as_deref(), &w.content) {
+            Outcome::Write { text, .. } => {
+                let b = edit::write(&w.path, &text, &ctx.stamp)?;
+                st.backups.extend(b.map(|b| b.display().to_string()));
+                st.files.push(w.path.display().to_string());
+                st.watchdogs.insert(
+                    w.harness.to_owned(),
+                    WatchdogRec { harness: w.harness.to_owned(), path: w.path.display().to_string(), kind: w.kind },
+                );
+                writeln!(
+                    out,
+                    "{}",
+                    step(Mark::Ok, &format!("{:<12} {}", format!("wd:{}", w.harness), ctx.env.show(&w.path)))
+                )?;
+            }
+            Outcome::Unchanged => {
+                st.watchdogs.entry(w.harness.to_owned()).or_insert_with(|| WatchdogRec {
+                    harness: w.harness.to_owned(),
+                    path: w.path.display().to_string(),
+                    kind: w.kind,
+                });
+            }
+            Outcome::Occupied => {
+                let f = ctx.env.show(&w.path);
+                writeln!(
+                    out,
+                    "{}",
+                    step(
+                        Mark::Warn,
+                        &format!(
+                            "{:<12} {}",
+                            format!("wd:{}", w.harness),
+                            tr!("{f} 不是 Uniflo 写入的，未覆盖", "{f} is not managed by Uniflo, left alone")
+                        )
                     )
-                )
-            )?;
+                )?;
+            }
+            Outcome::Invalid(e) => {
+                writeln!(out, "{}", step(Mark::Info, &format!("{:<12} {e}", format!("wd:{}", w.harness))))?;
+            }
+        }
+    }
+    for w in &p.unwatchdogs {
+        let path = PathBuf::from(&w.path);
+        let existing = std::fs::read_to_string(&path).ok();
+        match watchdog::file_remove(existing.as_deref()) {
+            Outcome::Write { .. } => {
+                let b = edit::delete(&path, &ctx.stamp)?;
+                st.backups.extend(b.map(|b| b.display().to_string()));
+                writeln!(
+                    out,
+                    "{}",
+                    step(
+                        Mark::Ok,
+                        &format!(
+                            "{:<12} {}",
+                            format!("wd:{}", w.harness),
+                            tr!("已移除 {}", "removed {}", ctx.env.show(&path))
+                        )
+                    )
+                )?;
+            }
+            Outcome::Occupied => {
+                let f = ctx.env.show(&path);
+                writeln!(
+                    out,
+                    "{}",
+                    step(
+                        Mark::Warn,
+                        &format!(
+                            "{:<12} {}",
+                            format!("wd:{}", w.harness),
+                            tr!("{f} 已不是 Uniflo 写入的，保留", "{f} is no longer Uniflo's, kept")
+                        )
+                    )
+                )?;
+            }
+            Outcome::Unchanged | Outcome::Invalid(_) => {}
         }
     }
     if let Some(f) = &p.unskill {

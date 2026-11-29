@@ -259,11 +259,11 @@ fn interactive_questions_and_confirmation() {
     let settings = h.json(".claude/settings.json");
     let cmd = settings["hooks"]["SessionStart"][0]["hooks"][0]["command"].as_str().unwrap();
     assert_eq!(cmd, edit::hook_command(BIN));
-    assert!(settings["hooks"].get("PostToolUse").is_none(), "messaging hook stays off by default");
+    assert!(settings["hooks"].get("Stop").is_none(), "asyncRewake hook stays off by default");
     assert_eq!(h.json(".cursor/mcp.json")["mcpServers"]["uniflo"], json!({"command": BIN, "args": ["mcp"]}));
     assert_eq!(h.state().harnesses["claude"].result, "skipped", "no claude CLI on PATH");
     assert!(h.state().hook.is_some());
-    assert!(!h.state().message && h.state().message_hook.is_none());
+    assert!(!h.state().message && h.state().rewake_hooks.is_empty() && h.state().watchdogs.is_empty());
     h.setup(args(|a| (a.uninstall, a.yes) = (true, true)), false, "");
     assert!(!h.path(".claude/settings.json").exists(), "created only for the hook, removed with it");
     // Choosing "skip" is remembered.
@@ -409,39 +409,45 @@ fn message_opt_in_is_off_by_default_and_uninstalls_symmetrically() {
     // Default setup leaves messaging completely off.
     h.setup(args(|a| (a.both, a.yes) = (true, true)), false, "");
     assert!(!h.state().message);
-    assert!(h.state().message_hook.is_none());
+    assert!(h.state().rewake_hooks.is_empty());
+    assert!(h.state().watchdogs.is_empty());
     assert!(!h.path(".claude/settings.json").exists());
+    assert!(!h.path(".omp/agent/extensions/uniflo-watchdog.ts").exists());
+    assert!(!h.path(".config/opencode/plugins/uniflo-watchdog.js").exists());
     assert_eq!(h.json(".cursor/mcp.json")["mcpServers"]["uniflo"]["args"], json!(["mcp"]));
 
-    // Explicit `--message` adds `--message` to MCP configs AND native pull hooks across all hook-capable harnesses.
+    // Explicit `--message` adds `--message` to MCP configs, Claude asyncRewake hooks, and native watchdogs (NO pull hooks).
     h.setup(args(|a| (a.both, a.message, a.yes) = (true, true, true)), false, "");
     assert!(h.state().message);
-    assert!(h.state().message_hook.is_some());
-    assert!(h.state().message_hooks.contains_key("claude"));
-    assert!(h.state().message_hooks.contains_key("codex"));
-    assert!(h.state().message_hooks.contains_key("gemini"));
+    assert!(h.state().rewake_hooks.contains_key("claude"));
+    assert!(h.state().watchdogs.contains_key("omp"));
+    assert!(h.state().watchdogs.contains_key("opencode"));
+    assert!(h.read(".omp/agent/extensions/uniflo-watchdog.ts").contains("uniflo-managed-watchdog:"));
+    assert!(h.read(".config/opencode/plugins/uniflo-watchdog.js").contains("uniflo-managed-watchdog:"));
     assert_eq!(h.json(".cursor/mcp.json")["mcpServers"]["uniflo"]["args"], json!(["mcp", "--message"]));
     assert_eq!(h.json(".config/opencode/opencode.json")["mcp"]["uniflo"]["command"], json!([BIN, "mcp", "--message"]));
     assert!(h.read(".codex/config.toml").contains("--message"));
     let settings = h.json(".claude/settings.json");
+    assert!(settings["hooks"].get("PostToolUse").is_none());
+    assert!(settings["hooks"].get("UserPromptSubmit").is_none());
     assert_eq!(
-        settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"].as_str().unwrap(),
-        edit::message_hook_command(BIN)
+        settings["hooks"]["SessionStart"][0]["hooks"][0]["command"].as_str().unwrap(),
+        edit::rewake_hook_command_for(BIN, "claude")
     );
+    assert_eq!(settings["hooks"]["SessionStart"][0]["hooks"][0]["asyncRewake"], true);
     assert_eq!(
-        settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"].as_str().unwrap(),
-        edit::message_hook_command(BIN)
+        settings["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap(),
+        edit::rewake_hook_command_for(BIN, "claude")
     );
-    assert_eq!(
-        h.json(".codex/hooks.json")["hooks"]["PostToolUse"][0]["hooks"][0]["command"].as_str().unwrap(),
-        edit::message_hook_command_for(BIN, "codex")
-    );
-    assert_eq!(
-        h.json(".gemini/settings.json")["hooks"]["AfterTool"][0]["hooks"][0]["command"].as_str().unwrap(),
-        edit::message_hook_command_for(BIN, "gemini")
-    );
+    assert_eq!(settings["hooks"]["Stop"][0]["hooks"][0]["asyncRewake"], true);
+    assert!(!h.path(".codex/hooks.json").exists(), "codex has no native watchdog; no pull hooks installed");
+    assert!(!h.path(".gemini/settings.json").exists(), "gemini has no native watchdog; no pull hooks installed");
 
-    // `--reload` keeps `--message` enabled when binary moves.
+    // Re-running `--message` is idempotent.
+    let out_idem = h.setup(args(|a| (a.both, a.message, a.yes) = (true, true, true)), false, "");
+    assert!(out_idem.contains("已就绪"), "{out_idem}");
+
+    // `--reload` keeps `--message` enabled when binary moves and refreshes rewake hook paths.
     let mut ctx = h.ctx();
     ctx.bin = "/moved/uniflo".into();
     let mut out = Vec::new();
@@ -451,75 +457,252 @@ fn message_opt_in_is_off_by_default_and_uninstalls_symmetrically() {
         json!({"command": "/moved/uniflo", "args": ["mcp", "--message"]})
     );
     assert_eq!(
-        h.json(".claude/settings.json")["hooks"]["PostToolUse"][0]["hooks"][0]["command"].as_str().unwrap(),
-        edit::message_hook_command("/moved/uniflo")
+        h.json(".claude/settings.json")["hooks"]["SessionStart"][0]["hooks"][0]["command"].as_str().unwrap(),
+        edit::rewake_hook_command_for("/moved/uniflo", "claude")
     );
     assert_eq!(
-        h.json(".codex/hooks.json")["hooks"]["PostToolUse"][0]["hooks"][0]["command"].as_str().unwrap(),
-        edit::message_hook_command_for("/moved/uniflo", "codex")
+        h.json(".claude/settings.json")["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap(),
+        edit::rewake_hook_command_for("/moved/uniflo", "claude")
     );
+    assert!(h.path(".omp/agent/extensions/uniflo-watchdog.ts").is_file());
+    assert!(h.path(".config/opencode/plugins/uniflo-watchdog.js").is_file());
 
-    // Turning `--message` back off strips `--message` and removes all message hooks cleanly.
+    // Turning `--message` back off strips `--message` and removes rewake hooks and watchdogs cleanly.
     h.setup(args(|a| (a.both, a.yes) = (true, true)), false, "");
-    assert!(!h.state().message && h.state().message_hook.is_none() && h.state().message_hooks.is_empty());
+    assert!(!h.state().message && h.state().rewake_hooks.is_empty() && h.state().watchdogs.is_empty());
     assert_eq!(h.json(".cursor/mcp.json")["mcpServers"]["uniflo"]["args"], json!(["mcp"]));
-    assert!(!h.path(".claude/settings.json").exists(), "file created only for message hooks is removed");
-    assert!(!h.path(".codex/hooks.json").exists());
-    assert!(!h.path(".gemini/settings.json").exists());
+    assert!(!h.path(".claude/settings.json").exists(), "file created only for rewake hooks is removed");
+    assert!(!h.path(".omp/agent/extensions/uniflo-watchdog.ts").exists());
+    assert!(!h.path(".config/opencode/plugins/uniflo-watchdog.js").exists());
 
     // Opting in again and running `--uninstall` cleans up symmetrically across all harnesses.
     h.setup(args(|a| (a.both, a.message, a.yes) = (true, true, true)), false, "");
     assert!(h.path(".claude/settings.json").is_file());
-    assert!(h.path(".codex/hooks.json").is_file());
-    assert!(h.path(".gemini/settings.json").is_file());
+    assert!(h.path(".omp/agent/extensions/uniflo-watchdog.ts").is_file());
+    assert!(h.path(".config/opencode/plugins/uniflo-watchdog.js").is_file());
     h.setup(args(|a| (a.uninstall, a.yes) = (true, true)), false, "");
     assert!(!h.path(".claude/settings.json").exists());
-    assert!(!h.path(".codex/hooks.json").exists());
-    assert!(!h.path(".gemini/settings.json").exists());
-    assert!(!h.state().message && h.state().message_hook.is_none() && h.state().message_hooks.is_empty());
+    assert!(!h.path(".omp/agent/extensions/uniflo-watchdog.ts").exists());
+    assert!(!h.path(".config/opencode/plugins/uniflo-watchdog.js").exists());
+    assert!(!h.state().message && h.state().rewake_hooks.is_empty() && h.state().watchdogs.is_empty());
 }
 
 #[test]
-fn multi_harness_extra_configs_and_antigravity_reasonix_hooks_roundtrip() {
+fn multi_harness_extra_configs_and_reasonix_context_hook_roundtrip() {
     let h = Home::new();
-    h.write(
-        ".gemini/config/hooks.json",
-        "{\"herdr\":{\"PreInvocation\":[{\"type\":\"command\",\"command\":\"echo keep\"}]}}\n",
-    );
     h.write(".reasonix/settings.json", "{\"hooks\":{\"Stop\":[{\"match\":\"*\",\"command\":\"echo keep\"}]}}\n");
     h.write(".zcode/cli/config.json", "{\"mcp\":{\"servers\":{\"other\":{\"type\":\"url\",\"url\":\"http://x\"}}}}\n");
     h.write(".workbuddy/mcp.json", "{\"mcpServers\":{}}\n");
     h.write(".pi/agent/mcp.json", "{\"mcpServers\":{}}\n");
     h.setup(args(|a| (a.both, a.hook, a.message, a.yes) = (true, true, true, true)), false, "");
 
-    // Antigravity top-level `uniflo` hook namespace preserves `herdr`.
-    let agy_hooks = h.json(".gemini/config/hooks.json");
-    assert!(agy_hooks.get("herdr").is_some());
-    assert_eq!(
-        agy_hooks["uniflo"]["PreInvocation"][0]["command"].as_str().unwrap(),
-        edit::message_hook_command_for(BIN, "antigravity")
-    );
-    // Reasonix flat `{match, command}` hooks preserve `Stop`.
+    // Reasonix flat `{match, command}` SessionStart context hook preserves `Stop` and adds no pull hooks.
     let rx_hooks = h.json(".reasonix/settings.json");
     assert_eq!(rx_hooks["hooks"]["Stop"].as_array().unwrap().len(), 1);
     assert_eq!(
-        rx_hooks["hooks"]["PostToolUse"][0]["command"].as_str().unwrap(),
-        edit::message_hook_command_for(BIN, "reasonix")
+        rx_hooks["hooks"]["SessionStart"][0]["command"].as_str().unwrap(),
+        edit::context_hook_command_for(BIN, "reasonix")
     );
-    // Nested ZCode `mcp.servers.uniflo` + WorkBuddy + Pi MCP configs all carry `--message`.
+    assert!(rx_hooks["hooks"].get("PostToolUse").is_none());
+    // Nested ZCode `mcp.servers.uniflo` + WorkBuddy + Pi MCP configs all carry `--message`, and Pi gets its watchdog.
     assert_eq!(h.json(".zcode/cli/config.json")["mcp"]["servers"]["uniflo"]["args"], json!(["mcp", "--message"]));
     assert_eq!(h.json(".workbuddy/mcp.json")["mcpServers"]["uniflo"]["args"], json!(["mcp", "--message"]));
     assert_eq!(h.json(".pi/agent/mcp.json")["mcpServers"]["uniflo"]["args"], json!(["mcp", "--message"]));
+    assert!(h.path(".pi/agent/extensions/uniflo-watchdog.ts").is_file());
 
     // Uninstall removes only Uniflo entries and preserves user configs.
     h.setup(args(|a| (a.uninstall, a.yes) = (true, true)), false, "");
-    let agy_after = h.json(".gemini/config/hooks.json");
-    assert!(agy_after.get("herdr").is_some() && agy_after.get("uniflo").is_none());
     let rx_after = h.json(".reasonix/settings.json");
     assert_eq!(rx_after["hooks"]["Stop"].as_array().unwrap().len(), 1);
-    assert!(rx_after["hooks"].get("PostToolUse").is_none());
+    assert!(rx_after["hooks"].get("SessionStart").is_none());
     assert!(h.json(".zcode/cli/config.json")["mcp"]["servers"].get("uniflo").is_none());
     assert!(h.json(".zcode/cli/config.json")["mcp"]["servers"].get("other").is_some());
+    assert!(!h.path(".pi/agent/extensions/uniflo-watchdog.ts").exists());
+}
+
+#[test]
+fn native_watchdogs_cover_all_six_harnesses_and_respect_foreign_files() {
+    let h = Home::new();
+    for rel in
+        [".claude", ".pi/agent", ".omp/agent", ".prime/agent", ".config/opencode", ".config/kilo", ".config/mimocode"]
+    {
+        std::fs::create_dir_all(h.path(rel)).unwrap();
+    }
+    let foreign = "// my custom pi extension\nexport default function () {}\n";
+    h.write(".pi/agent/extensions/uniflo-watchdog.ts", foreign);
+    h.write(
+        ".claude/settings.json",
+        "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"echo user-stop\"}]}]}}\n",
+    );
+
+    let out = h.setup(args(|a| (a.both, a.hook, a.message, a.yes) = (true, true, true, true)), false, "");
+    assert!(
+        out.contains("不是 Uniflo 写入的") || out.contains("not written by Uniflo"),
+        "foreign pi watchdog reported:\n{out}"
+    );
+
+    // Foreign pi watchdog is untouched and NOT recorded in state.watchdogs.
+    assert_eq!(h.read(".pi/agent/extensions/uniflo-watchdog.ts"), foreign);
+    assert!(!h.state().watchdogs.contains_key("pi"));
+
+    // The other 5 harnesses receive managed native watchdogs with harness-specific identifiers.
+    for (id, rel, needle) in [
+        ("omp", ".omp/agent/extensions/uniflo-watchdog.ts", r#"const HARNESS = "omp";"#),
+        ("prime", ".prime/agent/extensions/uniflo-watchdog.ts", r#"const HARNESS = "prime";"#),
+        ("opencode", ".config/opencode/plugins/uniflo-watchdog.js", r#"const HARNESS = "opencode";"#),
+        ("kilo", ".config/kilo/plugin/uniflo-watchdog.js", r#"const HARNESS = "kilo";"#),
+        ("mimocode", ".config/mimocode/plugin/uniflo-watchdog.js", r#"const HARNESS = "mimocode";"#),
+    ] {
+        assert!(h.state().watchdogs.contains_key(id), "watchdog recorded for {id}");
+        let body = h.read(rel);
+        assert!(body.contains("uniflo-managed-watchdog:"), "{rel}");
+        assert!(body.contains(needle), "{rel} missing {needle}");
+    }
+
+    // Claude settings holds context SessionStart + asyncRewake SessionStart/Stop + user Stop hook (no pull hooks).
+    let claude = h.json(".claude/settings.json");
+    assert_eq!(claude["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
+    assert_eq!(claude["hooks"]["Stop"].as_array().unwrap().len(), 2);
+    assert!(claude["hooks"].get("PostToolUse").is_none());
+    assert!(claude["hooks"].get("UserPromptSubmit").is_none());
+
+    // Turning off `--message` keeps `--hook` (context SessionStart) and user Stop hook, removes rewake + watchdogs,
+    // and never touches the foreign pi watchdog.
+    h.setup(args(|a| (a.both, a.hook, a.yes) = (true, true, true)), false, "");
+    assert_eq!(h.read(".pi/agent/extensions/uniflo-watchdog.ts"), foreign);
+    for rel in [
+        ".omp/agent/extensions/uniflo-watchdog.ts",
+        ".prime/agent/extensions/uniflo-watchdog.ts",
+        ".config/opencode/plugins/uniflo-watchdog.js",
+        ".config/kilo/plugin/uniflo-watchdog.js",
+        ".config/mimocode/plugin/uniflo-watchdog.js",
+    ] {
+        assert!(!h.path(rel).exists(), "{rel} should be removed");
+    }
+    let claude_after = h.json(".claude/settings.json");
+    assert_eq!(claude_after["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
+    assert_eq!(claude_after["hooks"]["Stop"].as_array().unwrap().len(), 1);
+
+    // Uninstall leaves user Stop hook and foreign pi watchdog intact.
+    h.setup(args(|a| (a.uninstall, a.yes) = (true, true)), false, "");
+    assert_eq!(h.read(".pi/agent/extensions/uniflo-watchdog.ts"), foreign);
+    let claude_final = h.json(".claude/settings.json");
+    assert!(claude_final["hooks"].get("SessionStart").is_none());
+    assert_eq!(claude_final["hooks"]["Stop"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn reload_cleans_up_legacy_pull_hooks_from_v0212() {
+    let h = Home::new();
+    h.write(
+        ".claude/settings.json",
+        r#"{
+  "hooks": {
+    "SessionStart": [{"hooks":[{"type":"command","command":"'/opt/bin/uniflo' context --cwd \"$CLAUDE_PROJECT_DIR\" --limit 5 --since 14d 2>/dev/null || true"}]}],
+    "PostToolUse": [
+      {"hooks":[{"type":"command","command":"echo user-post"}]},
+      {"hooks":[{"type":"command","command":"'/opt/bin/uniflo' message hook --harness claude 2>/dev/null || true"}]}
+    ],
+    "UserPromptSubmit": [
+      {"hooks":[{"type":"command","command":"'/opt/bin/uniflo' message hook --harness claude 2>/dev/null || true"}]}
+    ]
+  }
+}"#,
+    );
+    h.write(
+        ".gemini/config/hooks.json",
+        r#"{
+  "other": {"PreInvocation": [{"type":"command","command":"echo keep"}]},
+  "uniflo": {
+    "PreInvocation": [{"type":"command","command":"'/opt/bin/uniflo' message hook --harness antigravity 2>/dev/null || true","timeout":5}],
+    "PostToolUse": [{"matcher":".*","hooks":[{"type":"command","command":"'/opt/bin/uniflo' message hook --harness antigravity 2>/dev/null || true","timeout":5}]}]
+  }
+}"#,
+    );
+    h.write(
+        ".reasonix/settings.json",
+        r#"{
+  "hooks": {
+    "PostToolUse": [
+      {"match":"*","command":"echo keep-reasonix"},
+      {"match":"*","command":"'/opt/bin/uniflo' message hook --harness reasonix 2>/dev/null || true"}
+    ]
+  }
+}"#,
+    );
+    let legacy_state = serde_json::json!({
+        "version": 2,
+        "asked": true,
+        "mode": "mcp",
+        "binary": "/opt/bin/uniflo",
+        "harnesses": {
+            "claude": {"result": "connected"},
+            "antigravity": {"result": "connected"},
+            "reasonix": {"result": "skipped"}
+        },
+        "context_hooks": {
+            "claude": {
+                "harness": "claude",
+                "path": h.path(".claude/settings.json").display().to_string(),
+                "format": "claude",
+                "events": ["SessionStart"],
+                "created": []
+            }
+        },
+        "message": true,
+        "message_hook": {
+            "path": h.path(".claude/settings.json").display().to_string(),
+            "created": []
+        },
+        "message_hooks": {
+            "antigravity": {
+                "harness": "antigravity",
+                "path": h.path(".gemini/config/hooks.json").display().to_string(),
+                "format": "antigravity",
+                "events": ["PreInvocation", "PostToolUse"],
+                "created": ["uniflo"]
+            },
+            "claude": {
+                "harness": "claude",
+                "path": h.path(".claude/settings.json").display().to_string(),
+                "format": "claude",
+                "events": ["PostToolUse", "UserPromptSubmit"],
+                "created": ["hooks.UserPromptSubmit"]
+            },
+            "reasonix": {
+                "harness": "reasonix",
+                "path": h.path(".reasonix/settings.json").display().to_string(),
+                "format": "reasonix",
+                "events": ["PostToolUse"],
+                "created": []
+            }
+        }
+    });
+    h.write("config/uniflo/setup.json", &serde_json::to_string_pretty(&legacy_state).unwrap());
+
+    h.setup(args(|a| (a.reload, a.message, a.yes) = (true, true, true)), false, "");
+
+    // Claude: legacy pull hooks removed, user PostToolUse & SessionStart context preserved, asyncRewake installed.
+    let claude = h.json(".claude/settings.json");
+    assert_eq!(claude["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
+    assert_eq!(claude["hooks"]["PostToolUse"][0]["hooks"][0]["command"], "echo user-post");
+    assert!(claude["hooks"].get("UserPromptSubmit").is_none(), "created empty event removed");
+    assert_eq!(claude["hooks"]["SessionStart"].as_array().unwrap().len(), 2, "context + asyncRewake");
+    assert_eq!(claude["hooks"]["Stop"].as_array().unwrap().len(), 1, "Stop asyncRewake");
+
+    // Antigravity: `uniflo` block removed, sibling `other` preserved.
+    let agy = h.json(".gemini/config/hooks.json");
+    assert!(agy.get("uniflo").is_none());
+    assert!(agy.get("other").is_some());
+
+    // Reasonix: legacy pull hook removed, user hook preserved.
+    let rx = h.json(".reasonix/settings.json");
+    assert_eq!(rx["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
+    assert_eq!(rx["hooks"]["PostToolUse"][0]["command"], "echo keep-reasonix");
+
+    // State no longer serializes legacy pull-hook fields.
+    let raw_state = h.read("config/uniflo/setup.json");
+    assert!(!raw_state.contains("message_hook"), "legacy fields cleared: {raw_state}");
 }
 
 #[test]

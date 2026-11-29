@@ -2,7 +2,7 @@
 
 > 所有 harness 归一后的唯一对外格式：`Session`、`Event`、`Envelope`，以及接口响应类型。真源 `crates/uniflo-schema/src/`。
 
-状态：`current` · 更新：2026-11-17
+状态：`current` · 更新：2026-11-29
 
 ## 兼容规则
 
@@ -240,11 +240,11 @@
 | 类型 | 用途 | 字段 |
 |---|---|---|
 | `AgentMessage` | 一条跨会话消息 | `id`、`from`、`to`、`text`、`kind?`、`reply_to?`、`created_at`、`delivered_at?`、`acked_at?` |
-| `MessageTarget` | 发送时目标会话快照 | `key`、`harness`、`title?`、`cwd?`、`status`、`pid?`、`delivery`（`"hook"` \| `"pty_or_hook"` \| `"resume"`）、`resume_command?` |
+| `MessageTarget` | 发送时目标会话快照 | `key`、`harness`、`title?`、`cwd?`、`status`、`pid?`、`delivery`（`"watchdog"` \| `"inbox"`）、`resume_command?` |
 | `SendMessageRequest` | `POST /v1/messages` 请求体 | `to`（精确 key / 唯一前缀 / `cwd:<目录>`，自动排除 `from` 自身）、`from?`、`text`（≤ 64 KiB）、`kind?`、`reply_to?`、`deliver?`（`"auto"` \| `"wake"` \| `"inbox"`）、`wait_secs?`（1–90）、`hop?`（防循环跳数） |
-| `SendMessageResponse` | `POST /v1/messages` 响应 | `message`（`AgentMessage`）、`target`（`MessageTarget`）、`delivery_channel?`（`"herdr"` \| `"tmux"` \| `"resume_wake"` \| `"resume_failed"` \| `"inbox"` \| `"inbox_busy"` \| `"loop_guard"`）、`delivery_detail?`、`reply?`（`AgentMessage`） |
+| `SendMessageResponse` | `POST /v1/messages` 响应 | `message`（`AgentMessage`）、`target`（`MessageTarget`）、`delivery_channel?`（`"watchdog"` \| `"inbox"` \| `"loop_guard"`）、`delivery_detail?`、`reply?`（`AgentMessage`） |
 | `InboxResponse` | `GET /v1/messages` 响应 | `to?`、`messages[]`（`AgentMessage`）、`unread` |
-| `PeerInfo` | 一个可对话同事会话 | `key`、`harness`、`title?`、`cwd?`、`status`、`pid?`、`updated_at`、`channel`（`"herdr"` \| `"tmux"` \| `"resume_wake"` \| `"inbox"`）、`terminal?`、`unread` |
+| `PeerInfo` | 一个可对话同事会话 | `key`、`harness`、`title?`、`cwd?`、`status`、`pid?`、`updated_at`、`channel`（`"watchdog"` \| `"inbox"`）、`terminal?`（`watchdog` 时为看门狗类型如 `pi_ext`/`omp_ext`/`opencode_plugin`/`kilo_plugin`/`claude_rewake`/`wait_once`）、`unread` |
 | `PeersResponse` | `GET /v1/messages/peers` 响应 | `self_key?`（按调用方 `pid` 或 `self` 识别的自身 key）、`peers[]`（`PeerInfo`） |
 | `AckMessagesRequest` | `POST /v1/messages/ack` 请求体 | `ids[]`、`to?`、`state?`（`"delivered"` \| `"acked"`，默认 `"acked"`） |
 | `AckMessagesResponse` | `POST /v1/messages/ack` 响应 | `updated` |

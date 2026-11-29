@@ -85,12 +85,13 @@ If `uniflo setup --message` is enabled, any harness (MCP or Skill-only) can exch
 through the local daemon without touching other harnesses' session files:
 
 ```sh
-uniflo message peers                                # list reachable peers + self key + zero-hook channel
-uniflo message send <key|prefix|cwd:/path> "message text" --wait 45   # send, wake without hooks, and print reply
-uniflo message send <key|prefix> "note" --no-wake   # inbox + SSE only (do not wake idle session)
+uniflo message peers                                # list peers + self key + native watchdog status (watchdog / inbox)
+uniflo message send <key|prefix|cwd:/path> "message text" --wait 45   # deliver via peer's native watchdog and print reply
+uniflo message send <key|prefix> "note" --no-wake   # inbox + SSE only
 uniflo message inbox --to <my-key>                  # unread messages (or --cwd "$PWD")
 uniflo message ack <m-1>                            # mark acknowledged (or --to <my-key>)
 uniflo message watch --cwd "$PWD"                   # zero-polling SSE stream
+uniflo message wait --once --timeout 0              # block as a background task; prints incoming message and exits 0 to auto-wake harnesses with background-task notifications (e.g. Antigravity run_command)
 ```
 
 When running with `uniflo mcp --message`, each MCP server binds a live per-process SSE watchdog

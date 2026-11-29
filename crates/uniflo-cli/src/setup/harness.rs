@@ -14,17 +14,33 @@ pub struct Spec {
     pub skill: Skill,
     /// Optional native hook configuration for context injection and/or cross-agent message pull.
     pub hooks: Option<HookSpec>,
+    /// Optional in-process native watchdog plugin/extension installed when `--message` is enabled.
+    pub watchdog: Option<WatchdogSpec>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchdogKind {
+    /// `@earendil-works/pi-coding-agent` extension (`pi`, `omp`, `prime`).
+    PiExt,
+    /// OpenCode-family JS plugin (`opencode`, `kilo`, `mimocode`).
+    OpenCodePlugin,
+}
+
+#[derive(Clone, Copy)]
+pub struct WatchdogSpec {
+    /// Home-relative path where the managed single-file watchdog lives.
+    pub file: &'static str,
+    pub kind: WatchdogKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HookFormat {
-    /// `hooks.<Event> = [{ hooks: [{ type: "command", command }] }]` (Claude Code, Codex, CodeBuddy, Qoder, WorkBuddy, Command Code, Devin).
+    /// `hooks.<Event> = [{ hooks: [{ type: "command", command }] }]` (Claude Code, Codex, CodeBuddy, Qoder, WorkBuddy, Devin).
     Claude,
     /// `hooks.<Event> = [{ matcher: "", hooks: [{ name, type: "command", command }] }]` (Gemini CLI).
     Gemini,
-    /// Top-level `uniflo.{PreInvocation, PostToolUse}` namespace (Antigravity `hooks.json`).
-    Antigravity,
     /// `hooks.<Event> = [{ match: "*", command }]` (Reasonix).
     Reasonix,
 }
@@ -35,8 +51,8 @@ pub struct HookSpec {
     pub format: HookFormat,
     /// Event used for `SessionStart` context injection (if supported).
     pub context_event: Option<&'static str>,
-    /// Events used for silent cross-agent message pull hooks (`--message`).
-    pub message_events: &'static [&'static str],
+    /// Events used for asynchronous re-wake watchdog hooks (`asyncRewake: true`, `--message`).
+    pub rewake_events: &'static [&'static str],
 }
 
 pub enum Mcp {
@@ -93,8 +109,9 @@ pub const SPECS: &[Spec] = &[
             file: ".claude/settings.json",
             format: HookFormat::Claude,
             context_event: Some("SessionStart"),
-            message_events: &["PostToolUse", "UserPromptSubmit"],
+            rewake_events: &["SessionStart", "Stop"],
         }),
+        watchdog: None,
     },
     Spec {
         id: "codex",
@@ -112,8 +129,9 @@ pub const SPECS: &[Spec] = &[
             file: ".codex/hooks.json",
             format: HookFormat::Claude,
             context_event: Some("SessionStart"),
-            message_events: &["PostToolUse", "UserPromptSubmit"],
+            rewake_events: &[],
         }),
+        watchdog: None,
     },
     Spec {
         id: "gemini",
@@ -131,8 +149,9 @@ pub const SPECS: &[Spec] = &[
             file: ".gemini/settings.json",
             format: HookFormat::Gemini,
             context_event: Some("SessionStart"),
-            message_events: &["AfterTool", "BeforeAgent"],
+            rewake_events: &[],
         }),
+        watchdog: None,
     },
     Spec {
         id: "antigravity",
@@ -141,12 +160,8 @@ pub const SPECS: &[Spec] = &[
         dirs: &[".gemini/antigravity", ".gemini/antigravity-cli", ".gemini/config"],
         mcp: Mcp::File { file: ".gemini/config/mcp_config.json", key: &["mcpServers"], shape: Shape::Plain },
         skill: Skill::Link(".gemini/config/skills"),
-        hooks: Some(HookSpec {
-            file: ".gemini/config/hooks.json",
-            format: HookFormat::Antigravity,
-            context_event: None,
-            message_events: &["PreInvocation", "PostToolUse"],
-        }),
+        hooks: None,
+        watchdog: None,
     },
     Spec {
         id: "factory",
@@ -161,6 +176,7 @@ pub const SPECS: &[Spec] = &[
         },
         skill: Skill::Link(".factory/skills"),
         hooks: None,
+        watchdog: None,
     },
     Spec {
         id: "codebuddy",
@@ -178,8 +194,9 @@ pub const SPECS: &[Spec] = &[
             file: ".codebuddy/settings.json",
             format: HookFormat::Claude,
             context_event: Some("SessionStart"),
-            message_events: &["PostToolUse", "UserPromptSubmit"],
+            rewake_events: &[],
         }),
+        watchdog: None,
     },
     Spec {
         id: "qoder",
@@ -197,8 +214,9 @@ pub const SPECS: &[Spec] = &[
             file: ".qoder/settings.json",
             format: HookFormat::Claude,
             context_event: Some("SessionStart"),
-            message_events: &["PostToolUse", "UserPromptSubmit"],
+            rewake_events: &[],
         }),
+        watchdog: None,
     },
     Spec {
         id: "workbuddy",
@@ -211,8 +229,9 @@ pub const SPECS: &[Spec] = &[
             file: ".workbuddy/settings.json",
             format: HookFormat::Claude,
             context_event: Some("SessionStart"),
-            message_events: &["PostToolUse", "UserPromptSubmit"],
+            rewake_events: &[],
         }),
+        watchdog: None,
     },
     Spec {
         id: "cursor",
@@ -222,6 +241,7 @@ pub const SPECS: &[Spec] = &[
         mcp: Mcp::File { file: ".cursor/mcp.json", key: &["mcpServers"], shape: Shape::Plain },
         skill: Skill::Link(".cursor/skills"),
         hooks: None,
+        watchdog: None,
     },
     Spec {
         id: "omp",
@@ -231,6 +251,7 @@ pub const SPECS: &[Spec] = &[
         mcp: Mcp::File { file: ".omp/agent/mcp.json", key: &["mcpServers"], shape: Shape::Stdio },
         skill: Skill::Shared,
         hooks: None,
+        watchdog: Some(WatchdogSpec { file: ".omp/agent/extensions/uniflo-watchdog.ts", kind: WatchdogKind::PiExt }),
     },
     Spec {
         id: "opencode",
@@ -240,6 +261,10 @@ pub const SPECS: &[Spec] = &[
         mcp: Mcp::File { file: ".config/opencode/opencode.json", key: &["mcp"], shape: Shape::OpenCode },
         skill: Skill::Shared,
         hooks: None,
+        watchdog: Some(WatchdogSpec {
+            file: ".config/opencode/plugins/uniflo-watchdog.js",
+            kind: WatchdogKind::OpenCodePlugin,
+        }),
     },
     Spec {
         id: "pi",
@@ -249,6 +274,7 @@ pub const SPECS: &[Spec] = &[
         mcp: Mcp::File { file: ".pi/agent/mcp.json", key: &["mcpServers"], shape: Shape::Plain },
         skill: Skill::Link(".pi/agent/skills"),
         hooks: None,
+        watchdog: Some(WatchdogSpec { file: ".pi/agent/extensions/uniflo-watchdog.ts", kind: WatchdogKind::PiExt }),
     },
     Spec {
         id: "commandcode",
@@ -257,12 +283,8 @@ pub const SPECS: &[Spec] = &[
         dirs: &[".commandcode"],
         mcp: Mcp::File { file: ".commandcode/mcp.json", key: &["mcpServers"], shape: Shape::Plain },
         skill: Skill::Link(".commandcode/skills"),
-        hooks: Some(HookSpec {
-            file: ".commandcode/settings.json",
-            format: HookFormat::Claude,
-            context_event: None,
-            message_events: &["PostToolUse"],
-        }),
+        hooks: None,
+        watchdog: None,
     },
     Spec {
         id: "kilo",
@@ -272,6 +294,10 @@ pub const SPECS: &[Spec] = &[
         mcp: Mcp::File { file: ".config/kilo/kilo.jsonc", key: &["mcp"], shape: Shape::OpenCode },
         skill: Skill::Link(".config/kilo/skills"),
         hooks: None,
+        watchdog: Some(WatchdogSpec {
+            file: ".config/kilo/plugin/uniflo-watchdog.js",
+            kind: WatchdogKind::OpenCodePlugin,
+        }),
     },
     Spec {
         id: "mimocode",
@@ -281,6 +307,10 @@ pub const SPECS: &[Spec] = &[
         mcp: Mcp::File { file: ".config/mimocode/mimocode.jsonc", key: &["mcp"], shape: Shape::OpenCode },
         skill: Skill::Link(".config/mimocode/skills"),
         hooks: None,
+        watchdog: Some(WatchdogSpec {
+            file: ".config/mimocode/plugin/uniflo-watchdog.js",
+            kind: WatchdogKind::OpenCodePlugin,
+        }),
     },
     Spec {
         id: "zcode",
@@ -290,6 +320,7 @@ pub const SPECS: &[Spec] = &[
         mcp: Mcp::File { file: ".zcode/cli/config.json", key: &["mcp", "servers"], shape: Shape::Stdio },
         skill: Skill::Link(".zcode/skills"),
         hooks: None,
+        watchdog: None,
     },
     Spec {
         id: "prime",
@@ -299,6 +330,7 @@ pub const SPECS: &[Spec] = &[
         mcp: Mcp::File { file: ".prime/agent/settings.json", key: &["mcpServers"], shape: Shape::Stdio },
         skill: Skill::Shared,
         hooks: None,
+        watchdog: Some(WatchdogSpec { file: ".prime/agent/extensions/uniflo-watchdog.ts", kind: WatchdogKind::PiExt }),
     },
     Spec {
         id: "kimi",
@@ -308,6 +340,7 @@ pub const SPECS: &[Spec] = &[
         mcp: Mcp::File { file: ".kimi-code/mcp.json", key: &["mcpServers"], shape: Shape::Plain },
         skill: Skill::Shared,
         hooks: None,
+        watchdog: None,
     },
     Spec {
         id: "kiro",
@@ -317,6 +350,7 @@ pub const SPECS: &[Spec] = &[
         mcp: Mcp::File { file: ".kiro/settings/mcp.json", key: &["mcpServers"], shape: Shape::Plain },
         skill: Skill::Link(".kiro/skills"),
         hooks: None,
+        watchdog: None,
     },
     Spec {
         id: "copilot",
@@ -326,6 +360,7 @@ pub const SPECS: &[Spec] = &[
         mcp: Mcp::File { file: ".copilot/mcp-config.json", key: &["mcpServers"], shape: Shape::Copilot },
         skill: Skill::Link(".copilot/skills"),
         hooks: None,
+        watchdog: None,
     },
     Spec {
         id: "qwen",
@@ -335,6 +370,7 @@ pub const SPECS: &[Spec] = &[
         mcp: Mcp::File { file: ".qwen/settings.json", key: &["mcpServers"], shape: Shape::Plain },
         skill: Skill::Link(".qwen/skills"),
         hooks: None,
+        watchdog: None,
     },
     Spec {
         id: "reasonix",
@@ -347,8 +383,9 @@ pub const SPECS: &[Spec] = &[
             file: ".reasonix/settings.json",
             format: HookFormat::Reasonix,
             context_event: Some("SessionStart"),
-            message_events: &["PostToolUse", "UserPromptSubmit"],
+            rewake_events: &[],
         }),
+        watchdog: None,
     },
     Spec {
         id: "devin",
@@ -361,8 +398,9 @@ pub const SPECS: &[Spec] = &[
             file: ".config/devin/config.json",
             format: HookFormat::Claude,
             context_event: Some("SessionStart"),
-            message_events: &["UserPromptSubmit"],
+            rewake_events: &[],
         }),
+        watchdog: None,
     },
     Spec {
         id: "hermes",
@@ -372,6 +410,7 @@ pub const SPECS: &[Spec] = &[
         mcp: Mcp::None,
         skill: Skill::Link(".hermes/skills"),
         hooks: None,
+        watchdog: None,
     },
     Spec {
         id: "minimax",
@@ -381,6 +420,7 @@ pub const SPECS: &[Spec] = &[
         mcp: Mcp::None,
         skill: Skill::Link(".minimax/skills"),
         hooks: None,
+        watchdog: None,
     },
     Spec {
         id: "grok",
@@ -390,6 +430,7 @@ pub const SPECS: &[Spec] = &[
         mcp: Mcp::None,
         skill: Skill::Link(".grok/skills"),
         hooks: None,
+        watchdog: None,
     },
     Spec {
         id: "dsh",
@@ -399,6 +440,7 @@ pub const SPECS: &[Spec] = &[
         mcp: Mcp::None,
         skill: Skill::Shared,
         hooks: None,
+        watchdog: None,
     },
     Spec {
         id: "crosery",
@@ -408,6 +450,7 @@ pub const SPECS: &[Spec] = &[
         mcp: Mcp::None,
         skill: Skill::Shared,
         hooks: None,
+        watchdog: None,
     },
     Spec {
         id: "openclaw",
@@ -417,6 +460,7 @@ pub const SPECS: &[Spec] = &[
         mcp: Mcp::None,
         skill: Skill::Shared,
         hooks: None,
+        watchdog: None,
     },
     Spec {
         id: "craft",
@@ -426,6 +470,7 @@ pub const SPECS: &[Spec] = &[
         mcp: Mcp::None,
         skill: Skill::Shared,
         hooks: None,
+        watchdog: None,
     },
     Spec {
         id: "cline",
@@ -435,6 +480,7 @@ pub const SPECS: &[Spec] = &[
         mcp: Mcp::None,
         skill: Skill::Shared,
         hooks: None,
+        watchdog: None,
     },
     Spec {
         id: "roo",
@@ -444,6 +490,7 @@ pub const SPECS: &[Spec] = &[
         mcp: Mcp::None,
         skill: Skill::Shared,
         hooks: None,
+        watchdog: None,
     },
     Spec {
         id: "kodu",
@@ -453,6 +500,7 @@ pub const SPECS: &[Spec] = &[
         mcp: Mcp::None,
         skill: Skill::Shared,
         hooks: None,
+        watchdog: None,
     },
 ];
 

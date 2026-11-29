@@ -233,43 +233,21 @@ fn opt_in_mcp_cli_and_silent_hook_end_to_end() {
     drop(wd_in);
     assert!(wd_child.wait().unwrap().success());
 
-    // 4. CLI `message send` -> `message hook` injects once, then stays silent.
-    let send = env
-        .cmd()
-        .args(["message", "send", "claude:alpha", "build", "green", "--from", "agent-b", "--no-wake", "--json"])
-        .output()
-        .unwrap();
-    assert!(send.status.success(), "{}", String::from_utf8_lossy(&send.stderr));
-
-    let hook_input = json!({"session_id":"alpha","cwd":env.dir.path().join("proj")}).to_string();
-    let run_hook = |url: &str| {
-        let mut c = base_cmd(env.dir.path(), url);
-        let mut child = c
-            .args(["message", "hook", "--harness", "claude"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(hook_input.as_bytes()).unwrap();
-        child.wait_with_output().unwrap()
-    };
-
-    let first = run_hook(&env.url);
-    assert!(first.status.success());
-    let stdout1 = String::from_utf8(first.stdout).unwrap();
-    assert!(stdout1.contains("<uniflo-messages>") && stdout1.contains("build green"), "{stdout1}");
-
-    // Second hook call: already delivered, completely silent.
-    let second = run_hook(&env.url);
-    assert!(second.status.success());
-    assert!(second.stdout.is_empty(), "expected empty stdout, got: {}", String::from_utf8_lossy(&second.stdout));
-
-    // Offline daemon: hook exits 0 silently without blocking the host agent.
+    // 4. Offline daemon safety: `message wait --rewake` exits 0 silently without waking.
     let closed = format!("http://127.0.0.1:{}", free_port());
-    let offline = run_hook(&closed);
+    let hook_input = json!({"session_id":"alpha","cwd":env.dir.path().join("proj")}).to_string();
+    let mut c = base_cmd(env.dir.path(), &closed);
+    let mut child = c
+        .args(["message", "wait", "--rewake", "--harness", "claude", "--timeout", "2"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(hook_input.as_bytes()).unwrap();
+    let offline = child.wait_with_output().unwrap();
     assert!(offline.status.success());
-    assert!(offline.stdout.is_empty());
+    assert!(offline.stdout.is_empty() && offline.stderr.is_empty());
 }
 
 #[test]
@@ -398,4 +376,97 @@ fn same_cwd_sessions_do_not_steal_messages() {
 
     let _ = daemon.kill();
     let _ = daemon.wait();
+}
+
+#[test]
+fn message_wait_once_rewake_and_supersede() {
+    let env = Env::start();
+
+    // 1. `--once` mode: registers live native watchdog, wakes on message, prints to stdout, exits 0.
+    let w_once = env
+        .cmd()
+        .args(["message", "wait", "--once", "--session", "claude:alpha", "--timeout", "10"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait briefly for SSE registration to land.
+    let mut registered = false;
+    for _ in 0..40 {
+        let peers_out = env.cmd().args(["message", "peers", "--json"]).output().unwrap();
+        if let Ok(v) = serde_json::from_slice::<Value>(&peers_out.stdout)
+            && v["peers"]
+                .as_array()
+                .is_some_and(|ps| ps.iter().any(|p| p["key"] == "claude:alpha" && p["channel"] == "watchdog"))
+        {
+            registered = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(registered, "expected `uniflo message wait --once` to register native watchdog on daemon");
+
+    let t0 = Instant::now();
+    let send = env
+        .cmd()
+        .args(["message", "send", "claude:alpha", "ping-once", "--from", "antigravity:peer", "--json"])
+        .output()
+        .unwrap();
+    assert!(send.status.success(), "{}", String::from_utf8_lossy(&send.stderr));
+    let sent_v: Value = serde_json::from_slice(&send.stdout).unwrap();
+    assert_eq!(sent_v["delivery_channel"], "watchdog", "must deliver via Layer 0 watchdog: {sent_v}");
+
+    let once_out = w_once.wait_with_output().unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(3), "wait --once took {:?}", t0.elapsed());
+    assert_eq!(once_out.status.code(), Some(0));
+    let stdout = String::from_utf8(once_out.stdout).unwrap();
+    assert!(stdout.contains("<uniflo-messages>") && stdout.contains("ping-once"), "{stdout}");
+
+    // 2. `--rewake` mode: second waiter supersedes first (first exits 0 cleanly), incoming message wakes second with exit 2.
+    let hook_in = json!({"session_id":"alpha","cwd":env.dir.path().join("proj")}).to_string();
+    let spawn_rewake = |url: &str, timeout: &str| {
+        let mut child = base_cmd(env.dir.path(), url)
+            .args(["message", "wait", "--rewake", "--harness", "claude", "--timeout", timeout])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(hook_in.as_bytes()).unwrap();
+        child
+    };
+
+    let w1 = spawn_rewake(&env.url, "15");
+    std::thread::sleep(Duration::from_millis(150));
+    let w2 = spawn_rewake(&env.url, "15");
+    let w1_out = w1.wait_with_output().unwrap();
+    assert_eq!(w1_out.status.code(), Some(0), "superseded rewake hook must exit 0 silently");
+    assert!(w1_out.stdout.is_empty() && w1_out.stderr.is_empty());
+
+    std::thread::sleep(Duration::from_millis(120));
+    let send2 = env
+        .cmd()
+        .args(["message", "send", "claude:alpha", "wake-claude-now", "--from", "omp:peer", "--json"])
+        .output()
+        .unwrap();
+    assert!(send2.status.success());
+    let sent2: Value = serde_json::from_slice(&send2.stdout).unwrap();
+    assert_eq!(sent2["delivery_channel"], "watchdog");
+
+    let w2_out = w2.wait_with_output().unwrap();
+    assert_eq!(w2_out.status.code(), Some(2), "rewake mode must exit 2 when a message arrives");
+    let combined = format!("{}{}", String::from_utf8_lossy(&w2_out.stdout), String::from_utf8_lossy(&w2_out.stderr));
+    assert!(combined.contains("<uniflo-messages>") && combined.contains("wake-claude-now"), "{combined}");
+
+    // 3. Timeout and offline daemon in `--rewake` mode always exit 0 silently (never cause rewake loops).
+    let timed = spawn_rewake(&env.url, "1").wait_with_output().unwrap();
+    assert_eq!(timed.status.code(), Some(0));
+    assert!(timed.stdout.is_empty() && timed.stderr.is_empty());
+
+    let closed = format!("http://127.0.0.1:{}", free_port());
+    let offline = spawn_rewake(&closed, "5").wait_with_output().unwrap();
+    assert_eq!(offline.status.code(), Some(0));
+    assert!(offline.stdout.is_empty() && offline.stderr.is_empty());
 }
