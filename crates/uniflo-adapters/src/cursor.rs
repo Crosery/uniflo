@@ -86,7 +86,13 @@ impl Adapter for CursorAgent {
     }
 
     fn roots(&self) -> Vec<PathBuf> {
-        self.transcripts.roots()
+        let mut out = self.transcripts.roots();
+        if let Some(dir) = self.ide.db.parent().filter(|p| p.is_dir())
+            && !out.iter().any(|r| r == dir)
+        {
+            out.push(dir.to_path_buf());
+        }
+        out
     }
 
     fn source_for(&self, path: &Path) -> Option<PathBuf> {

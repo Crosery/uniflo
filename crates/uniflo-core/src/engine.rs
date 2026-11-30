@@ -113,6 +113,9 @@ struct Entry {
     /// Per-session monotonic revision bumped on every transcript/meta/usage/family change,
     /// allowing per-session gateway caches to stay hot across unrelated `state_gen` churn.
     rev: u64,
+    /// Monotonic revision bumped only when `session.model` is written by a transcript/meta read
+    /// or full-transcript reconciliation — immune to unrelated `rev` bumps from `family`/`live`.
+    model_rev: u64,
     tracker: StatusTracker,
     tracker_since: i64,
     turn_ended: bool,
@@ -131,6 +134,7 @@ impl Entry {
         Entry {
             key_arc,
             rev,
+            model_rev: 0,
             session: Arc::new(Session {
                 key,
                 harness: harness.to_owned(),
@@ -182,8 +186,11 @@ impl Entry {
         if p.cwd.is_some() {
             s.cwd = p.cwd;
         }
-        if p.model.is_some() {
-            s.model = p.model;
+        if let Some(m) = p.model.filter(|m| !m.trim().is_empty() && m != "<synthetic>")
+            && s.model.as_deref() != Some(m.as_str())
+        {
+            s.model = Some(m);
+            self.model_rev = self.model_rev.wrapping_add(1);
         }
         if let Some(t) = p.started_at.filter(|t| *t > 0) {
             s.started_at = Some(s.started_at.map_or(t, |x| x.min(t)));
@@ -205,7 +212,18 @@ impl Entry {
         } else {
             None
         };
-        if need_ts || new_preview.is_some() {
+        let new_model = match &e.body {
+            Body::AssistantMessage { model: Some(m), .. }
+                if !m.trim().is_empty() && m != "<synthetic>" && (e.pos.is_some() || self.session.model.is_none()) =>
+            {
+                (self.session.model.as_deref() != Some(m.as_str())).then(|| m.clone())
+            }
+            Body::Usage(u) if self.session.model.is_none() => {
+                u.model.as_deref().filter(|m| !m.trim().is_empty() && *m != "<synthetic>").map(str::to_owned)
+            }
+            _ => None,
+        };
+        if need_ts || new_preview.is_some() || new_model.is_some() {
             let s = Arc::make_mut(&mut self.session);
             if e.ts > 0 {
                 s.updated_at = s.updated_at.max(e.ts);
@@ -215,6 +233,10 @@ impl Entry {
             }
             if let Some(p) = new_preview {
                 s.preview = Some(p);
+            }
+            if let Some(m) = new_model {
+                s.model = Some(m);
+                self.model_rev = self.model_rev.wrapping_add(1);
             }
         }
     }
@@ -1207,6 +1229,7 @@ impl Engine {
                 Entry {
                     key_arc,
                     rev: base_rev,
+                    model_rev: 0,
                     session: Arc::new(cs.session),
                     tracker_since: cs.tracker.since,
                     turn_ended: false,

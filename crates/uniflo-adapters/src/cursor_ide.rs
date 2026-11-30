@@ -151,10 +151,34 @@ impl Ide {
         }
         let c = open_ro(&self.db).ok()?;
         let parents = cached.parents.get_or_insert_with(|| Self::parents(&c));
-        let m = Self::value(&c, &format!("{DATA}{id}"))
-            .map(|d| MetaPatch { parent: parents.get(id).cloned(), ..data_meta(&d) });
+        let m = Self::value(&c, &format!("{DATA}{id}")).map(|d| {
+            let mut patch = MetaPatch { parent: parents.get(id).cloned(), ..data_meta(&d) };
+            // When `modelConfig` is `"default"` / Auto or `usageData` spans several models,
+            // fall back to the latest assistant bubble's `modelInfo.modelName`.
+            if let Some(latest) = Self::latest_bubble_model(&c, id, &d) {
+                patch.model = Some(latest);
+            }
+            patch
+        });
         cached.metas.insert(id.to_owned(), m.clone());
         m
+    }
+
+    /// Walk `fullConversationHeadersOnly` newest-first for the latest assistant bubble's
+    /// recorded `modelInfo.modelName` (at most a handful of single-key lookups).
+    fn latest_bubble_model(c: &Connection, cid: &str, data: &Value) -> Option<String> {
+        let heads = data.get("fullConversationHeadersOnly")?.as_array()?;
+        for h in heads.iter().rev() {
+            if h.get("type").and_then(Value::as_u64) == Some(1) {
+                continue;
+            }
+            let Some(bid) = str_of(h, "bubbleId") else { continue };
+            let Some(b) = Self::value(c, &format!("{BUBBLE}{cid}:{bid}")) else { continue };
+            if let Some(m) = b.pointer("/modelInfo/modelName").and_then(Value::as_str).filter(|m| named(m)) {
+                return Some(m.to_owned());
+            }
+        }
+        None
     }
 
     /// Composers that have at least one bubble row, by skipping from composer to composer
@@ -193,8 +217,9 @@ impl Ide {
                 Some((kind, b, bid))
             })
             .collect();
-        let meta = MetaPatch { parent: parents.get(cid).cloned(), ..data_meta(&data) };
-        let model = meta.model.clone();
+        let mut meta = MetaPatch { parent: parents.get(cid).cloned(), ..data_meta(&data) };
+        let base_model = meta.model.clone();
+        let mut latest_model: Option<String> = None;
         let key = session_key("cursor", cid);
         let mut evs: Vec<(String, i64, u64, Body)> = Vec::new();
         for (i, (kind, b, bid)) in ordered.iter().enumerate() {
@@ -209,12 +234,15 @@ impl Ide {
             }
             let bmodel =
                 b.pointer("/modelInfo/modelName").and_then(Value::as_str).filter(|m| named(m)).map(str::to_owned);
+            if let Some(m) = &bmodel {
+                latest_model = Some(m.clone());
+            }
+            let eff_model = bmodel.or_else(|| latest_model.clone()).or_else(|| base_model.clone());
             if let Some(th) = b.pointer("/thinking/text").and_then(Value::as_str).filter(|t| !t.trim().is_empty()) {
                 evs.push((format!("b{bid}:r"), t, pos, Body::Reasoning { text: th.to_owned() }));
             }
             if !text.trim().is_empty() {
-                let m = bmodel.clone().or_else(|| model.clone());
-                evs.push((format!("b{bid}"), t, pos, Body::AssistantMessage { text, model: m }));
+                evs.push((format!("b{bid}"), t, pos, Body::AssistantMessage { text, model: eff_model.clone() }));
             }
             let tool = b.get("toolFormerData").filter(|d| d.is_object());
             if let Some(d) = tool {
@@ -248,7 +276,7 @@ impl Ide {
                 let usage = Usage {
                     input: n("inputTokens"),
                     output: n("outputTokens"),
-                    model: bmodel.or_else(|| model.clone()),
+                    model: eff_model,
                     ..Default::default()
                 };
                 if usage.input + usage.output > 0 {
@@ -262,6 +290,9 @@ impl Ide {
         }
         if evs.is_empty() {
             return Ok(false);
+        }
+        if let Some(m) = latest_model {
+            meta.model = Some(m);
         }
         batch.items.push((cid.to_owned(), Record::Meta(meta)));
         for (id, t, pos, body) in evs {
@@ -376,5 +407,44 @@ pub mod tests {
         store(&db, &[b("aa", "1"), b("aa", "2"), b("bb", "1"), (format!("{DATA}cc"), json!({})), b("c", "9")], &[]);
         let c = open_ro(&db).unwrap();
         assert_eq!(Ide::with_bubbles(&c).unwrap(), ["aa", "bb", "c"]);
+    }
+
+    #[test]
+    fn latest_bubble_model_overrides_composer_config_in_conversation_and_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.vscdb");
+        let bubble = |model: &str| {
+            json!({"type":2,"text":"answer","createdAt":"2026-09-21T14:13:30Z",
+                "modelInfo":{"modelName":model}})
+        };
+        let composer = json!({"composerId":"c","createdAt":1790000000000i64,"modelConfig":{"modelName":"default"},
+        "fullConversationHeadersOnly":[
+            {"bubbleId":"u1","type":1},
+            {"bubbleId":"a1","type":2},
+            {"bubbleId":"u2","type":1},
+            {"bubbleId":"a2","type":2}
+        ]});
+        store(
+            &db,
+            &[
+                ("composerData:c".into(), composer),
+                ("bubbleId:c:u1".into(), json!({"type":1,"text":"q1"})),
+                ("bubbleId:c:a1".into(), bubble("gpt-5")),
+                ("bubbleId:c:u2".into(), json!({"type":1,"text":"q2"})),
+                ("bubbleId:c:a2".into(), bubble("claude-4.5-sonnet")),
+            ],
+            &[("c", 0, json!({}))],
+        );
+        let ide = Ide::new(db.clone());
+        assert_eq!(ide.meta("c").unwrap().model.as_deref(), Some("claude-4.5-sonnet"));
+
+        let mut batch = Batch::default();
+        let conn = open_ro(&db).unwrap();
+        assert!(Ide::conversation(&conn, "c", &HashMap::new(), &mut batch).unwrap());
+        let meta = batch.items.iter().find_map(|(_, r)| match r {
+            Record::Meta(m) => Some(m),
+            _ => None,
+        });
+        assert_eq!(meta.and_then(|m| m.model.as_deref()), Some("claude-4.5-sonnet"));
     }
 }

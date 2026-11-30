@@ -86,6 +86,10 @@ impl LineDecoder for Codex {
         Some(SourceId { id: id.to_owned(), parent: None })
     }
 
+    fn carry_across_gap(head: &Self::State) -> Self::State {
+        State { records: head.records, model: head.model.clone(), ..Default::default() }
+    }
+
     fn decode(&self, v: &Value, cx: &mut Cx<'_, State>) {
         let t = v.get("timestamp").and_then(ts).unwrap_or(0);
         let p = v.get("payload").unwrap_or(&Value::Null);
@@ -112,6 +116,10 @@ impl LineDecoder for Codex {
             "event_msg" => event_msg(p, t, cx),
             "token_usage_record" => {
                 let Some(u) = p.get("usage").filter(|u| u.is_object()) else { return };
+                if let Some(m) = string_of(p, "model") {
+                    cx.state.model = Some(m.clone());
+                    cx.meta().model = Some(m);
+                }
                 let usage = openai_usage(u, cx.state.model.clone());
                 cx.state.records = true;
                 match string_of(p, "response_id") {
@@ -153,7 +161,7 @@ fn response_item(p: &Value, t: i64, cx: &mut Cx<'_, State>) {
                     let synthetic = INJECTED.iter().any(|m| text.trim_start().starts_with(m));
                     Body::UserMessage { text, synthetic }
                 }
-                "assistant" => Body::AssistantMessage { text, model: None },
+                "assistant" => Body::AssistantMessage { text, model: cx.state.model.clone() },
                 role => {
                     Body::System { subtype: if role.is_empty() { "message".into() } else { role.to_owned() }, text }
                 }
@@ -522,5 +530,37 @@ mod tests {
         assert!(!a.decoder.is_source(&fx.root().join("session_index.jsonl")));
         assert!(!a.decoder.is_source(Path::new("/elsewhere/rollout-x.jsonl")));
         assert!(a.decoder.is_source(&fx.root().join("2026/rollout-x.jsonl")));
+    }
+
+    #[test]
+    fn large_rollout_carries_model_across_summary_gap_into_follow() {
+        let fx = Fixture::new();
+        let a = adapter(&fx);
+        let pad = "p".repeat(4000);
+        let mut s = l("session_meta", json!({"id":ID,"timestamp":"2026-10-02T10:11:56Z","cwd":"/repo"}));
+        s += &l("turn_context", json!({"turn_id":"t1","cwd":"/repo","model":"gpt-6.2-sol"}));
+        for i in 0..150 {
+            s += &l(
+                "response_item",
+                json!({"type":"message","id":format!("u{i}"),"role":"user","content":[{"type":"input_text","text":format!("{i}-{pad}")}]}),
+            );
+        }
+        let p = fx.write(&format!("2026/rollout-2026-10-02T10-11-56-{ID}.jsonl"), &s);
+        let out1 = a.read(&p, None).unwrap();
+        assert!(out1.summary);
+
+        // Append an assistant reply + token_usage_record without a new turn_context: carried state keeps the model.
+        fx.append(
+            &p,
+            &(l(
+                "response_item",
+                json!({"type":"message","id":"a1","role":"assistant","content":[{"type":"output_text","text":"done"}]}),
+            ) + &l("token_usage_record", json!({"response_id":"r1","usage":{"input_tokens":50,"output_tokens":10}}))),
+        );
+        let out2 = a.read(&p, Some(&out1.cursor)).unwrap();
+        let g = crate::common::testkit::group(out2.batch);
+        let r = &g[ID];
+        assert!(matches!(&r.events[0].body, Body::AssistantMessage { model: Some(m), .. } if m == "gpt-6.2-sol"));
+        assert!(matches!(&r.events[1].body, Body::Usage(u) if u.model.as_deref() == Some("gpt-6.2-sol")));
     }
 }

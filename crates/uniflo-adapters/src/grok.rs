@@ -69,6 +69,9 @@ pub struct State {
     /// `promptIndex` (0-based) of the newest user fragment; its turn is `prompt + 1`.
     prompt: Option<u64>,
     model: Option<String>,
+    /// Last `current_model_id` read from `summary.json`, so an unchanged sidecar never
+    /// overwrites a newer `updates.jsonl` `_meta.modelId`.
+    summary_model: Option<String>,
     /// callId → tool title until the call's final result, to name results.
     names: HashMap<String, String>,
     /// Newest activity (ms): a turn end taken from `events.jsonl` must not precede it.
@@ -125,6 +128,10 @@ impl LineDecoder for Grok {
 
     fn max_depth(&self) -> usize {
         2
+    }
+
+    fn carry_across_gap(head: &Self::State) -> Self::State {
+        State { model: head.model.clone(), summary_model: head.summary_model.clone(), ..Default::default() }
     }
 
     fn decode(&self, v: &Value, cx: &mut Cx<'_, State>) {
@@ -378,14 +385,15 @@ impl Grok {
         out
     }
 
-    /// Newest `turn_started` / `turn_ended` in `events.jsonl`: (turn number, ended, ts, outcome).
-    fn last_turn_event(src: &Path) -> Option<(u64, bool, i64, Option<String>)> {
+    /// Newest `turn_started` / `turn_ended` in `events.jsonl`.
+    fn last_turn_event(src: &Path) -> Option<TurnEvent> {
         let mut f = std::fs::File::open(Self::session_dir(src).join("events.jsonl")).ok()?;
         let len = f.metadata().ok()?.len();
         f.seek(SeekFrom::Start(len.saturating_sub(EVENTS_TAIL))).ok()?;
         let mut buf = Vec::new();
         f.read_to_end(&mut buf).ok()?;
         let mut turn = None;
+        let mut model = None;
         let mut last = None;
         for line in buf.split(|b| *b == b'\n') {
             let Ok(v) = serde_json::from_slice::<Value>(line) else { continue };
@@ -393,14 +401,34 @@ impl Grok {
             match str_of(&v, "type") {
                 Some("turn_started") => {
                     turn = v.get("turn_number").and_then(Value::as_u64).map(|n| n + 1);
-                    last = turn.map(|n| (n, false, t, None));
+                    if let Some(m) = string_of(&v, "model_id") {
+                        model = Some(m);
+                    }
+                    last =
+                        turn.map(|n| TurnEvent { turn: n, ended: false, ts: t, outcome: None, model: model.clone() });
                 }
-                Some("turn_ended") => last = turn.map(|n| (n, true, t, string_of(&v, "outcome"))),
+                Some("turn_ended") => {
+                    last = turn.map(|n| TurnEvent {
+                        turn: n,
+                        ended: true,
+                        ts: t,
+                        outcome: string_of(&v, "outcome"),
+                        model: model.clone(),
+                    });
+                }
                 _ => {}
             }
         }
         last
     }
+}
+
+struct TurnEvent {
+    turn: u64,
+    ended: bool,
+    ts: i64,
+    outcome: Option<String>,
+    model: Option<String>,
 }
 
 fn dirs(p: &Path) -> Vec<PathBuf> {
@@ -462,9 +490,26 @@ impl Sidecar for Grok {
                 .map(|t| (2, t))
                 .or_else(|| string_of(&s, "session_summary").map(|t| (1, t)));
             m.cwd = s.pointer("/info/cwd").and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_owned);
-            m.model = string_of(&s, "current_model_id");
+            let sm = string_of(&s, "current_model_id");
+            if let Some(ref cur) = sm
+                && (st.model.is_none() || st.summary_model.as_deref() != Some(cur.as_str()))
+            {
+                m.model = Some(cur.clone());
+                st.model = Some(cur.clone());
+            }
+            if sm.is_some() {
+                st.summary_model = sm;
+            }
             m.started_at = s.get("created_at").and_then(ts);
             m.updated_at = s.get("last_active_at").or_else(|| s.get("updated_at")).and_then(ts);
+        }
+        let turn_ev = Self::last_turn_event(src);
+        if m.model.is_none()
+            && st.model.is_none()
+            && let Some(TurnEvent { model: Some(ref em), .. }) = turn_ev
+        {
+            m.model = Some(em.clone());
+            st.model = Some(em.clone());
         }
         if m.cwd.is_none() {
             m.cwd = dir.parent().and_then(|g| g.file_name()).and_then(|n| n.to_str()).map(percent_decode);
@@ -488,7 +533,7 @@ impl Sidecar for Grok {
             out.push(ev(format!("turn{}:usage", t.turn), t.ts, Body::Usage(usage)));
             st.usage_sent = st.usage_sent.max(t.turn);
         }
-        if let Some((n, true, t, outcome)) = Self::last_turn_event(src)
+        if let Some(TurnEvent { turn: n, ended: true, ts: t, outcome, .. }) = turn_ev
             && n > st.done
             && t >= st.last
         {
@@ -807,5 +852,31 @@ mod tests {
         );
         assert_eq!((u.input, u.cache_read, u.output, u.reasoning), (100, 300, 20, 5), "both inside");
         assert_eq!(percent_decode("%2FUsers%2Fme%20x"), "/Users/me x");
+    }
+
+    #[test]
+    fn stale_summary_model_never_reverts_mid_session_switch() {
+        let fx = Fixture::new();
+        let a = gk(&fx);
+        let dir = format!("{G}/{P}");
+        let p = fx.write(&format!("{dir}/updates.jsonl"), &full_turn());
+        fx.write(&format!("{dir}/summary.json"), &json!({"current_model_id":"grok-4"}).to_string());
+        let out1 = uniflo_core::Adapter::read(&a, &p, None).unwrap();
+        assert_eq!(group(out1.batch)[P].meta.model.as_deref(), Some("grok-4"));
+
+        // New user prompt switches to grok-4.2 in updates.jsonl, while summary.json is untouched.
+        let switched = upd(
+            1790000010,
+            json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"next"},
+                "_meta":{"modelId":"grok-4.2","promptIndex":1}}),
+        );
+        fx.append(&p, &switched);
+        let out2 = uniflo_core::Adapter::read(&a, &p, Some(&out1.cursor)).unwrap();
+        assert_eq!(group(out2.batch)[P].meta.model.as_deref(), Some("grok-4.2"));
+
+        // When summary.json actually updates to grok-5, follow emits grok-5.
+        fx.write(&format!("{dir}/summary.json"), &json!({"current_model_id":"grok-5"}).to_string());
+        let out3 = uniflo_core::Adapter::read(&a, &p, Some(&out2.cursor)).unwrap();
+        assert_eq!(group(out3.batch)[P].meta.model.as_deref(), Some("grok-5"));
     }
 }

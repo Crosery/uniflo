@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "windows")]
 use uniflo_core::util::env_dir;
 use uniflo_core::util::{home, str_of, string_of};
-use uniflo_core::{Cx, HarnessInfo, JsonlAdapter, LineDecoder, SourceId};
+use uniflo_core::{Cx, HarnessInfo, JsonlAdapter, LineDecoder, MetaPatch, SourceId};
 use uniflo_schema::{Body, Usage};
 
 pub struct ClineFamily {
@@ -118,6 +118,7 @@ impl LineDecoder for ClineFamily {
         }
         let mut last_call_id = String::new();
         let mut last_cmd_id = String::new();
+        let mut current_model: Option<String> = None;
         for (idx, item) in items.iter().enumerate() {
             let ts = item.get("ts").and_then(Value::as_i64).unwrap_or(0);
             let say = str_of(item, "say").unwrap_or("");
@@ -141,8 +142,11 @@ impl LineDecoder for ClineFamily {
                     cx.emit(format!("{ts}:u{idx}"), ts, Body::UserMessage { text: text.to_owned(), synthetic: false });
                 ev.partial = partial;
             } else if say == "text" {
-                let ev =
-                    cx.emit(format!("{ts}:a{idx}"), ts, Body::AssistantMessage { text: text.to_owned(), model: None });
+                let ev = cx.emit(
+                    format!("{ts}:a{idx}"),
+                    ts,
+                    Body::AssistantMessage { text: text.to_owned(), model: current_model.clone() },
+                );
                 ev.partial = partial;
             } else if say == "reasoning" {
                 let ev = cx.emit(format!("{ts}:r{idx}"), ts, Body::Reasoning { text: text.to_owned() });
@@ -198,7 +202,13 @@ impl LineDecoder for ClineFamily {
             } else if say == "api_req_started" || say == "api_req_finished" {
                 if let Ok(p) = serde_json::from_str::<Value>(text) {
                     let n = |k: &str| p.get(k).and_then(Value::as_u64).unwrap_or(0);
-                    let model = string_of(&p, "model");
+                    let model = string_of(&p, "model")
+                        .or_else(|| string_of(&p, "modelId"))
+                        .or_else(|| string_of(&p, "apiModelId"));
+                    if let Some(m) = &model {
+                        current_model = Some(m.clone());
+                        cx.emit_meta(MetaPatch { model: Some(m.clone()), ..Default::default() });
+                    }
                     // Cline already splits cache reads/writes out of `tokensIn` for every provider.
                     let usage = Usage {
                         input: n("tokensIn"),
@@ -206,20 +216,21 @@ impl LineDecoder for ClineFamily {
                         cache_read: n("cacheReads"),
                         cache_write: n("cacheWrites"),
                         reasoning: 0,
-                        model: model.clone(),
+                        model: model.or_else(|| current_model.clone()),
                         cost_usd: reported_cost(p.get("cost")),
                     };
-                    if usage.input > 0 || usage.output > 0 {
+                    if usage.input + usage.output + usage.cache_read + usage.cache_write > 0 {
                         cx.emit(format!("{ts}:usage{idx}"), ts, Body::Usage(usage));
-                    }
-                    if let Some(model) = model {
-                        cx.meta().model = Some(model);
                     }
                 }
             } else if say == "completion_result" || ask == "completion_result" {
                 cx.emit(format!("{ts}:end{idx}"), ts, Body::TurnEnd { reason: Some("complete".into()) });
             } else if ask == "followup" {
-                cx.emit(format!("{ts}:ask{idx}"), ts, Body::AssistantMessage { text: text.to_owned(), model: None });
+                cx.emit(
+                    format!("{ts}:ask{idx}"),
+                    ts,
+                    Body::AssistantMessage { text: text.to_owned(), model: current_model.clone() },
+                );
                 cx.emit(format!("{ts}:end{idx}"), ts, Body::TurnEnd { reason: Some("ask_followup".into()) });
             } else if say == "error" || ask == "api_req_failed" {
                 cx.emit(format!("{ts}:err{idx}"), ts, Body::System { subtype: "error".into(), text: text.to_owned() });
@@ -319,6 +330,7 @@ fn decode_api_history(items: &[Value], cx: &mut Cx<'_, ()>) {
 mod tests {
     use super::*;
     use crate::common::testkit::{Fixture, kinds};
+    use uniflo_core::Record;
     use uniflo_schema::Status;
 
     #[test]
@@ -448,5 +460,42 @@ mod tests {
             vec!["user_message", "reasoning", "tool_call", "tool_result", "assistant_message", "turn_end"]
         );
         assert_eq!(r.status(), Status::Idle);
+    }
+
+    #[test]
+    fn mid_session_model_switch_emits_inline_meta_and_populates_events() {
+        let fx = Fixture::new();
+        let adapter = JsonlAdapter::new(ClineFamily {
+            info: HarnessInfo { id: "cline", name: "Cline" },
+            roots: vec![fx.root().to_path_buf()],
+        });
+        let json_body = serde_json::to_string(&json!([
+            {"ts": 1715000001000i64, "type": "say", "say": "task", "text": "Switch models"},
+            {"ts": 1715000002000i64, "type": "say", "say": "api_req_started", "text": "{\"model\":\"claude-3-5-sonnet\",\"tokensIn\":0,\"tokensOut\":0,\"cacheReads\":50}"},
+            {"ts": 1715000003000i64, "type": "say", "say": "text", "text": "Part one"},
+            {"ts": 1715000004000i64, "type": "say", "say": "api_req_finished", "text": "{\"apiModelId\":\"claude-4-opus\",\"tokensIn\":10,\"tokensOut\":20}"},
+            {"ts": 1715000005000i64, "type": "say", "say": "text", "text": "Part two"}
+        ]))
+        .unwrap();
+        let path = fx.write("task_switch/ui_messages.json", &json_body);
+        let mut meta_models = Vec::new();
+        let mut assistant_models = Vec::new();
+        let mut usage_models = Vec::new();
+        uniflo_core::Adapter::read_all(&adapter, &path, &["task_switch".into()], &mut |_, rec| match rec {
+            Record::Meta(m) => {
+                if let Some(model) = m.model {
+                    meta_models.push(model);
+                }
+            }
+            Record::Event(e) => match e.body {
+                Body::AssistantMessage { model, .. } => assistant_models.push(model),
+                Body::Usage(u) => usage_models.push((u.model, u.cache_read)),
+                _ => {}
+            },
+        })
+        .unwrap();
+        assert_eq!(meta_models, ["claude-3-5-sonnet", "claude-4-opus"]);
+        assert_eq!(assistant_models, [Some("claude-3-5-sonnet".into()), Some("claude-4-opus".into())]);
+        assert_eq!(usage_models, [(Some("claude-3-5-sonnet".into()), 50), (Some("claude-4-opus".into()), 0)]);
     }
 }

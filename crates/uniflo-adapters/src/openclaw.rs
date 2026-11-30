@@ -106,12 +106,14 @@ impl LineDecoder for Legacy {
     }
 }
 
-/// Per-session follow state: newest `seq`, and the visible list (length + hash).
+/// Per-session follow state: newest `seq`, visible list (length + hash), and `session_windows.model`.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 struct Seen {
     sig: (i64, i64, i64),
     len: usize,
     hash: u64,
+    #[serde(default)]
+    sess_model: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -292,13 +294,14 @@ impl OpenClaw {
         for w in &windows {
             let sig = sigs.get(&w.id).copied().unwrap_or_default();
             let old = prev.as_ref().and_then(|p| p.sessions.get(&w.id));
-            if let Some(o) = old.filter(|o| o.sig == sig) {
+            let model_changed = old.is_some_and(|o| o.sess_model != w.patch.model);
+            if let Some(o) = old.filter(|o| o.sig == sig && !model_changed) {
                 st.sessions.insert(w.id.clone(), o.clone());
                 continue;
             }
             let vis = s.visible(&w.id)?;
             let take = match (prev.as_ref(), old) {
-                // Same branch, grown: only the new tail.
+                // Same branch, grown (or model-only update): only the new tail.
                 (Some(_), Some(o)) if vis.len() >= o.len && list_hash(&vis[..o.len]) == o.hash => &vis[o.len..],
                 (Some(_), Some(_)) => {
                     reset = true;
@@ -307,13 +310,24 @@ impl OpenClaw {
                 (Some(_), None) => &vis[..],
                 (None, _) => &vis[vis.len().saturating_sub(WINDOW)..],
             };
-            batch.items.push((w.id.clone(), Record::Meta(w.patch.clone())));
+            let mut patch = w.patch.clone();
+            // Do not let an unchanged `session_windows.model` revert a newer `model_change`
+            // decoded from `transcript_events` when only user/tool rows arrive.
+            if old.is_some() && !model_changed {
+                patch.model = None;
+            }
+            if !patch.is_empty() {
+                batch.items.push((w.id.clone(), Record::Meta(patch)));
+            }
             if cursor.is_none() && take.len() < vis.len() {
                 // The header entry carries the cwd.
                 s.decode(self.pi(), src, &w.id, &vis[..1], &mut batch)?;
             }
             s.decode(self.pi(), src, &w.id, take, &mut batch)?;
-            st.sessions.insert(w.id.clone(), Seen { sig, len: vis.len(), hash: list_hash(&vis) });
+            st.sessions.insert(
+                w.id.clone(),
+                Seen { sig, len: vis.len(), hash: list_hash(&vis), sess_model: w.patch.model.clone() },
+            );
         }
         if reset {
             return self.read_db(src, None).map(|o| ReadOutput { reset: true, ..o });
@@ -379,10 +393,11 @@ impl Adapter for OpenClaw {
         }
         let id = self.legacy.decoder.identify(src).map(|s| s.id).unwrap_or_default();
         let mut out = self.legacy.read(src, cursor)?;
+        let initial = cursor.is_none_or(|c| c.offset == 0 && c.size == 0);
         if self.in_store(src, &id) {
             out.batch.items.clear();
             out.batch.unknown.clear();
-        } else if let Some(m) = self.legacy_meta(src, &id).filter(|_| cursor.is_none()) {
+        } else if let Some(m) = self.legacy_meta(src, &id).filter(|_| initial) {
             out.batch.items.insert(0, (id, Record::Meta(m)));
         }
         Ok(out)
@@ -413,6 +428,9 @@ impl Adapter for OpenClaw {
             if self.in_store(src, &id) {
                 return Ok(self.legacy.read(src, None)?.cursor);
             }
+            if let Some(m) = self.legacy_meta(src, &id) {
+                sink(&id, Record::Meta(m));
+            }
             return self.legacy.read_all(src, ids, sink);
         }
         let s = Store::open(src)?;
@@ -430,7 +448,7 @@ impl Adapter for OpenClaw {
                 }
             }
             let sig = sigs.get(&w.id).copied().unwrap_or_default();
-            st.sessions.insert(w.id, Seen { sig, len: vis.len(), hash: list_hash(&vis) });
+            st.sessions.insert(w.id, Seen { sig, len: vis.len(), hash: list_hash(&vis), sess_model: w.patch.model });
         }
         Ok(Self::cursor_for(src, st))
     }
@@ -609,5 +627,57 @@ mod tests {
         assert_eq!(r.meta.parent.as_deref(), Some("P0"));
         assert_eq!(r.meta.cwd.as_deref(), Some("/w/l"));
         assert_eq!(r.status(), Status::Idle);
+
+        // read_all also populates legacy sessions.json metadata (including model).
+        let mut got_model = None;
+        a.read_all(&p, &["L1".into()], &mut |_, rec| {
+            if let Record::Meta(m) = rec
+                && m.model.is_some()
+            {
+                got_model = m.model;
+            }
+        })
+        .unwrap();
+        assert_eq!(got_model.as_deref(), Some("gpt-5"));
+    }
+
+    #[test]
+    fn sqlite_follow_tracks_session_model_switch_and_never_reverts_entry_model() {
+        let fx = Fixture::new();
+        let db = fx.root().join("agents/main/agent").join(DB);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute(
+            "INSERT INTO session_windows VALUES('s1','agent:main:main',NULL,1790000000000,1790000100000,1790000100000,1790000000000,'m-init','cli',NULL)",
+            [],
+        )
+        .unwrap();
+        put(&c, "s1", 1, msg("u1", None, json!({"role":"user","content":[{"type":"text","text":"hi"}]})));
+        put(
+            &c,
+            "s1",
+            2,
+            msg(
+                "a1",
+                Some("u1"),
+                json!({"role":"assistant","model":"m-real","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}),
+            ),
+        );
+        activate(&c, "s1", &[1, 2]);
+        let a = OpenClaw::new(fx.root().join("agents"));
+        let out1 = a.read(&db, None).unwrap();
+        assert_eq!(group(out1.batch)["s1"].meta.model.as_deref(), Some("m-real"));
+
+        // Follow user row while session_windows.model is still 'm-init': must not overwrite 'm-real'.
+        put(&c, "s1", 3, msg("u2", Some("a1"), json!({"role":"user","content":[{"type":"text","text":"next"}]})));
+        activate(&c, "s1", &[1, 2, 3]);
+        let out2 = a.read(&db, Some(&out1.cursor)).unwrap();
+        assert_eq!(group(out2.batch)["s1"].meta.model, None);
+
+        // In-place session_windows.model update with no new entries must emit the new model.
+        c.execute("UPDATE session_windows SET model='m-switched' WHERE session_id='s1'", []).unwrap();
+        let out3 = a.read(&db, Some(&out2.cursor)).unwrap();
+        assert_eq!(group(out3.batch)["s1"].meta.model.as_deref(), Some("m-switched"));
     }
 }

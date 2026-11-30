@@ -14,6 +14,7 @@ use anyhow::Result;
 use rusqlite::{Connection, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uniflo_core::adapter::Batch;
@@ -40,6 +41,10 @@ struct State {
     max_sess: i64,
     wal_size: u64,
     wal_mtime: i64,
+    /// Last effective model seen per session, so in-place model updates propagate on follow
+    /// even before a new message row is inserted.
+    #[serde(default)]
+    models: BTreeMap<String, String>,
 }
 
 fn ms(secs: Option<f64>) -> i64 {
@@ -51,12 +56,23 @@ struct Schema {
     msg_filter: String,
     msg_select: String,
     sess_select: String,
+    model_select: String,
 }
 
 impl Schema {
     fn load(c: &Connection) -> Result<Schema> {
         let m = columns(c, "messages")?;
         let s = columns(c, "sessions")?;
+        let smu = columns(c, "session_model_usage").unwrap_or_default();
+        let has_smu = smu.contains("session_id") && smu.contains("model") && smu.contains("last_seen");
+        let model_expr = if has_smu {
+            format!(
+                "COALESCE((SELECT u.model FROM session_model_usage u WHERE u.session_id = sessions.id AND COALESCE(u.model,'')<>'' ORDER BY u.last_seen DESC LIMIT 1), {})",
+                col(&s, "model")
+            )
+        } else {
+            col(&s, "model")
+        };
         let mut f = String::new();
         if m.contains("active") {
             f.push_str(" AND COALESCE(active,1)<>0");
@@ -70,10 +86,9 @@ impl Schema {
             col(&m, "reasoning_content")
         );
         let sess_select = format!(
-            "SELECT id, {}, {}, {}, {}, {}, {}, rowid, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM sessions",
+            "SELECT id, {}, {}, {model_expr}, {}, {}, {}, rowid, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM sessions",
             col(&s, "title"),
             col(&s, "cwd"),
-            col(&s, "model"),
             col(&s, "parent_session_id"),
             col(&s, "started_at"),
             col(&s, "title_source"),
@@ -87,7 +102,8 @@ impl Schema {
             col(&s, "last_activity_at"),
             col(&s, "ended_at"),
         );
-        Ok(Schema { msg_filter: f, msg_select, sess_select })
+        let model_select = format!("SELECT id, {model_expr} FROM sessions");
+        Ok(Schema { msg_filter: f, msg_select, sess_select, model_select })
     }
 }
 
@@ -255,13 +271,23 @@ impl Hermes {
         }
     }
 
-    fn state(&self, c: &Connection, src: &Path) -> Result<State> {
+    fn state(&self, c: &Connection, sc: &Schema, src: &Path) -> Result<State> {
         let (wal_size, wal_mtime) = wal_sig(src);
+        let mut models = BTreeMap::new();
+        let mut st = c.prepare(&sc.model_select)?;
+        for (id, model) in st.query_map([], |r| Ok((text(r, 0), nonempty(r, 1))))?.flatten() {
+            if let (Some(id), Some(model)) = (id, model)
+                && !id.is_empty()
+            {
+                models.insert(id, model);
+            }
+        }
         Ok(State {
             max_id: c.query_row("SELECT COALESCE(MAX(id),0) FROM messages", [], |r| r.get(0))?,
             max_sess: c.query_row("SELECT COALESCE(MAX(rowid),0) FROM sessions", [], |r| r.get(0))?,
             wal_size,
             wal_mtime,
+            models,
         })
     }
 
@@ -301,6 +327,11 @@ impl Hermes {
                 touched.push(s.id.clone());
             }
         }
+        for (id, model) in &st.models {
+            if prev.models.get(id) != Some(model) && !touched.contains(id) {
+                touched.push(id.clone());
+            }
+        }
         let mut usage = Vec::new();
         for id in &touched {
             for s in sessions(c, sc, "WHERE id=?1", &[id])? {
@@ -337,7 +368,7 @@ impl Adapter for Hermes {
         let c = open_ro(src)?;
         c.execute_batch("BEGIN")?;
         let sc = Schema::load(&c)?;
-        let st = self.state(&c, src)?;
+        let st = self.state(&c, &sc, src)?;
         let prev = cursor.and_then(|c| serde_json::from_value::<State>(c.state.clone()).ok());
         match (cursor, prev) {
             (Some(_), Some(p)) if p.max_id <= st.max_id && p.max_sess <= st.max_sess => self.follow(&c, &sc, &p, st),
@@ -349,7 +380,7 @@ impl Adapter for Hermes {
         let c = open_ro(src)?;
         c.execute_batch("BEGIN")?;
         let sc = Schema::load(&c)?;
-        let st = self.state(&c, src)?;
+        let st = self.state(&c, &sc, src)?;
         let mut usage = Vec::new();
         for s in sessions(&c, &sc, "", &[])? {
             sink(&s.id, Record::Meta(s.patch));
@@ -619,5 +650,30 @@ mod tests {
         assert_eq!(out.batch.unknown, ["role=mystery"]);
         let g = group(out.batch);
         assert_eq!(kinds(&g["a"].events), ["tool_result"]);
+    }
+
+    #[test]
+    fn model_usage_table_and_in_place_model_switch_propagate_on_follow() {
+        let d = db();
+        d.w.execute_batch(
+            "CREATE TABLE session_model_usage (session_id TEXT NOT NULL, model TEXT NOT NULL, last_seen REAL NOT NULL);",
+        )
+        .unwrap();
+        d.session("a", 1_900_000_000.0);
+        d.msg("a", "user", Some("hi"), 1_900_000_001.0, (None, None, None));
+        d.w.execute(
+            "INSERT INTO session_model_usage(session_id,model,last_seen) VALUES('a','m-old',100.0),('a','m-new',200.0)",
+            [],
+        )
+        .unwrap();
+        let out1 = d.ad.read(&d.db, None).unwrap();
+        assert_eq!(group(out1.batch)["a"].meta.model.as_deref(), Some("m-new"));
+
+        // Model switches in session_model_usage with no new messages: follow picks it up.
+        d.w.execute("INSERT INTO session_model_usage(session_id,model,last_seen) VALUES('a','m-latest',300.0)", [])
+            .unwrap();
+        let out2 = d.ad.read(&d.db, Some(&out1.cursor)).unwrap();
+        assert!(!out2.summary);
+        assert_eq!(group(out2.batch)["a"].meta.model.as_deref(), Some("m-latest"));
     }
 }

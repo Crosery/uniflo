@@ -1,6 +1,6 @@
 //! Engine integration: real filesystem, real watcher, real timing.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -352,4 +352,118 @@ async fn filesystem_watcher_notifies_both_symlinked_alias_and_canonical_root() {
     // Write directly into physical/canonical path
     std::fs::write(canonical_root.join("w.jsonl"), line("u", "via canonical")).unwrap();
     next_matching(&mut rx, Duration::from_secs(3), |e| matches!(e, Envelope::Event { .. })).await;
+}
+
+#[test]
+fn mid_file_model_switch_is_reconciled_by_usage_build_and_session_usage_reads_per_step_models() {
+    #[derive(Default, serde::Serialize, serde::Deserialize)]
+    struct State {
+        model: Option<String>,
+    }
+    struct ModelToy {
+        root: PathBuf,
+    }
+    impl LineDecoder for ModelToy {
+        type State = State;
+        fn info(&self) -> HarnessInfo {
+            HarnessInfo { id: "mtoy", name: "ModelToy" }
+        }
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+        fn is_source(&self, p: &Path) -> bool {
+            p.extension().is_some_and(|e| e == "jsonl") && p.starts_with(&self.root)
+        }
+        fn identify(&self, p: &Path) -> Option<SourceId> {
+            Some(SourceId { id: p.file_stem()?.to_str()?.to_owned(), parent: None })
+        }
+        fn carry_across_gap(head: &Self::State) -> Self::State {
+            State { model: head.model.clone() }
+        }
+        fn decode(&self, v: &Value, cx: &mut Cx<'_, State>) {
+            let ts = v["ts"].as_i64().unwrap_or(0);
+            match v["k"].as_str().unwrap_or("") {
+                "parent" => {
+                    cx.meta().parent = v["p"].as_str().map(str::to_owned);
+                }
+                "model" => {
+                    let m = v["m"].as_str().unwrap().to_owned();
+                    cx.state.model = Some(m.clone());
+                    cx.meta().model = Some(m);
+                }
+                "u" => {
+                    cx.emit_at(ts, Body::UserMessage { text: v["t"].as_str().unwrap_or("").into(), synthetic: false });
+                }
+                "a" => {
+                    let m = v["m"].as_str().map(str::to_owned).or_else(|| cx.state.model.clone());
+                    cx.emit_at(ts, Body::AssistantMessage { text: v["t"].as_str().unwrap_or("").into(), model: m });
+                }
+                "usage" => {
+                    cx.emit_at(
+                        ts,
+                        Body::Usage(uniflo_schema::Usage {
+                            input: v["in"].as_u64().unwrap_or(10),
+                            output: v["out"].as_u64().unwrap_or(5),
+                            model: cx.state.model.clone(),
+                            ..Default::default()
+                        }),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let pad = "x".repeat(4000);
+    let mut body = String::new();
+    body.push_str(&format!("{}\n", json!({"k":"model","m":"model-old","ts":1000})));
+    body.push_str(&format!("{}\n", json!({"k":"usage","in":100,"out":20,"ts":1001})));
+    // Push past HEAD_BYTES (256 KiB).
+    for i in 0..75 {
+        body.push_str(&format!("{}\n", json!({"k":"u","t":format!("head-{i}-{pad}"),"ts":1002 + i})));
+    }
+    // Mid-file model switch strictly in the skipped gap between HEAD_BYTES and TAIL_BYTES.
+    body.push_str(&format!("{}\n", json!({"k":"model","m":"model-new","ts":2000})));
+    body.push_str(&format!("{}\n", json!({"k":"usage","in":200,"out":40,"ts":2001})));
+    // Push past TAIL_BYTES (256 KiB) with user lines (no model record in tail).
+    for i in 0..75 {
+        body.push_str(&format!("{}\n", json!({"k":"u","t":format!("tail-{i}-{pad}"),"ts":2002 + i})));
+    }
+    std::fs::write(dir.path().join("big.jsonl"), &body).unwrap();
+
+    // Also test Entry::observe updating Session.model from AssistantMessage without MetaPatch
+    // while ignoring `<synthetic>`.
+    let mut small = String::new();
+    small.push_str(&format!("{}\n", json!({"k":"u","t":"hi","ts":10})));
+    small.push_str(&format!("{}\n", json!({"k":"a","t":"ok","m":"model-obs","ts":11})));
+    small.push_str(&format!("{}\n", json!({"k":"a","t":"err","m":"<synthetic>","ts":12})));
+    std::fs::write(dir.path().join("obs.jsonl"), &small).unwrap();
+
+    // Child session whose usage build calls `recompute_families` on `big`, bumping `big.rev`
+    // concurrently — `big`'s model must still reconcile because `model_rev` did not move.
+    let mut child = String::new();
+    child.push_str(&format!("{}\n", json!({"k":"parent","p":"big","ts":5000})));
+    child.push_str(&format!("{}\n", json!({"k":"model","m":"model-child","ts":5001})));
+    child.push_str(&format!("{}\n", json!({"k":"usage","in":50,"out":10,"ts":5002})));
+    std::fs::write(dir.path().join("child.jsonl"), &child).unwrap();
+
+    let adapter: Arc<dyn Adapter> = Arc::new(JsonlAdapter::new(ModelToy { root: dir.path().to_path_buf() }));
+    let engine = Engine::new(vec![adapter], EngineOptions { cache_path: None, usage: true, ..Default::default() });
+    engine.index();
+
+    // `Entry::observe` picked up `model-obs` and ignored `<synthetic>`.
+    assert_eq!(engine.session("mtoy:obs").unwrap().model.as_deref(), Some("model-obs"));
+
+    // Head+tail summary initially saw only `model-old` on `big`.
+    assert_eq!(engine.session("mtoy:big").unwrap().model.as_deref(), Some("model-old"));
+
+    // Pre-ready `session_usage()` uses `read_all()` so each step keeps its own historical model.
+    let pre = engine.session_usage("mtoy:big").unwrap();
+    let models: Vec<Option<&str>> = pre.steps.iter().map(|s| s.model.as_deref()).collect();
+    assert_eq!(models, vec![Some("model-old"), Some("model-new")]);
+
+    // Full background usage build reconciles `Session.model` to `model-new`.
+    engine.index_usage();
+    assert_eq!(engine.session("mtoy:big").unwrap().model.as_deref(), Some("model-new"));
 }

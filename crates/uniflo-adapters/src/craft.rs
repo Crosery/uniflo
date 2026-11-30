@@ -107,17 +107,22 @@ impl Craft {
         let title = string_of(head, "name").map(|t| (2, t)).or_else(|| {
             head.get("branchFromMessageId").is_none().then(|| string_of(head, "preview").map(|t| (1, t))).flatten()
         });
+        let clean_model = |m: String| match m.strip_prefix("pi/") {
+            Some(rest) => rest.to_owned(),
+            None => m,
+        };
+        let head_model = string_of(head, "model").map(clean_model);
         let meta = MetaPatch {
             parent,
             title,
             cwd: string_of(head, "workingDirectory").or_else(|| string_of(head, "workspaceRootPath")).map(expand_home),
-            model: string_of(head, "model").map(|m| m.strip_prefix("pi/").map_or(m.clone(), str::to_owned)),
+            model: head_model.clone(),
             started_at: head.get("createdAt").and_then(ts),
             updated_at: head.get("lastMessageAt").and_then(ts),
             ..Default::default()
         };
         batch.items.push((id.clone(), Record::Meta(meta)));
-        let model = string_of(head, "model");
+        let mut model = head_model;
         let msgs = &rows[1..];
         for (i, m) in msgs.iter().enumerate() {
             let pos = i as u64 + 1;
@@ -140,6 +145,15 @@ impl Craft {
                     }
                 }
                 "assistant" | "plan" if !nested || str_of(m, "type") == Some("plan") => {
+                    if let Some(msg_model) = string_of(m, "model").map(clean_model) {
+                        if model.as_deref() != Some(msg_model.as_str()) {
+                            batch.items.push((
+                                id.clone(),
+                                Record::Meta(MetaPatch { model: Some(msg_model.clone()), ..Default::default() }),
+                            ));
+                        }
+                        model = Some(msg_model);
+                    }
                     if !content.trim().is_empty() {
                         out.push((mid.clone(), Body::AssistantMessage { text: content, model: model.clone() }));
                         // The reply ends the turn unless the agent goes on with a tool.
@@ -386,5 +400,30 @@ mod tests {
         let hidden = l(json!({"name":"x","hidden":true})) + &l(json!({"id":"u","type":"user","content":"hi"}));
         std::fs::write(&file, hidden).unwrap();
         assert!(a.read(&dir, None).unwrap().batch.items.is_empty(), "hidden sessions are not listed");
+    }
+
+    #[test]
+    fn strips_pi_prefix_and_tracks_per_message_model_switch() {
+        let fx = Fixture::new();
+        let a = Craft { root: fx.root().join("workspaces") };
+        let body = l(json!({"id":"260901-brave-otter","model":"pi/claude-sonnet-4.5","createdAt":1790000000000i64}))
+            + &l(json!({"id":"m1","type":"user","content":"hi","timestamp":1790000001000i64}))
+            + &l(json!({"id":"m2","type":"assistant","content":"first","timestamp":1790000002000i64}))
+            + &l(
+                json!({"id":"m3","type":"assistant","content":"second","model":"pi/claude-opus-4.6","timestamp":1790000003000i64}),
+            );
+        let file = fx.write(&format!("workspaces/{S}/{FILE}"), &body);
+        let dir = file.parent().unwrap().to_path_buf();
+        let r = &group(a.read(&dir, None).unwrap().batch)["ws1/260901-brave-otter"];
+        assert_eq!(r.meta.model.as_deref(), Some("claude-opus-4.6"));
+        let models: Vec<Option<&str>> = r
+            .events
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::AssistantMessage { model, .. } => Some(model.as_deref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(models, [Some("claude-sonnet-4.5"), Some("claude-opus-4.6")]);
     }
 }

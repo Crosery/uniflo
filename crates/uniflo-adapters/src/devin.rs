@@ -51,6 +51,10 @@ struct State {
     max_row: i64,
     /// Visible session → its `main_chain_id` at the last read.
     leaves: BTreeMap<String, Option<i64>>,
+    /// Visible session → its `sessions.model` at the last read (so follow emits model changes
+    /// without re-stamping a stale `sessions.model` over a newer `generation_model`).
+    #[serde(default)]
+    models: BTreeMap<String, Option<String>>,
     wal_size: u64,
     wal_mtime: i64,
 }
@@ -272,6 +276,7 @@ impl Devin {
             max_row: c
                 .query_row(&format!("SELECT COALESCE(MAX({}),0) FROM message_nodes", sc.row), [], |r| r.get(0))?,
             leaves: ss.iter().map(|s| (s.id.clone(), s.leaf)).collect(),
+            models: ss.iter().map(|s| (s.id.clone(), s.model.clone())).collect(),
             wal_size,
             wal_mtime,
         };
@@ -295,8 +300,10 @@ impl Devin {
     fn follow(&self, c: &Connection, sc: &Schema, ss: &[Sess], prev: &State) -> Result<Option<Batch>> {
         let mut batch = Batch::default();
         for s in ss {
+            let known = prev.leaves.contains_key(&s.id);
+            let model_changed = prev.models.get(&s.id) != Some(&s.model);
             let new: Vec<(i64, i64)> = match prev.leaves.get(&s.id) {
-                Some(old) if *old == s.leaf && s.leaf.is_some() => continue,
+                Some(old) if *old == s.leaf && s.leaf.is_some() => Vec::new(),
                 Some(Some(old)) => {
                     let nodes = chain(c, sc, &s.id, s.leaf)?;
                     match nodes.iter().position(|n| n.1 == *old) {
@@ -311,11 +318,21 @@ impl Devin {
                 Some(None) => return Ok(None),
                 None => chain(c, sc, &s.id, s.leaf)?,
             };
-            if new.is_empty() {
+            if new.is_empty() && !model_changed {
                 continue;
             }
-            batch.items.push((s.id.clone(), Record::Meta(s.patch.clone())));
-            emit(c, sc, s, &new, &mut batch)?;
+            let mut patch = s.patch.clone();
+            // Do not let an unchanged `sessions.model` overwrite a newer `generation_model`
+            // emitted on an earlier turn when only user/tool rows arrive.
+            if known && !model_changed {
+                patch.model = None;
+            }
+            if !patch.is_empty() {
+                batch.items.push((s.id.clone(), Record::Meta(patch)));
+            }
+            if !new.is_empty() {
+                emit(c, sc, s, &new, &mut batch)?;
+            }
         }
         Ok(Some(batch))
     }
@@ -559,5 +576,41 @@ mod tests {
         let g = group(out2.batch);
         assert_eq!(kinds(&g["o1"].events), ["assistant_message", "turn_end"]);
         assert_eq!(g["o1"].status(), Status::Idle);
+    }
+
+    #[test]
+    fn follow_tracks_session_model_switch_and_never_reverts_generation_model() {
+        let d = db();
+        d.w.execute(
+            "INSERT INTO sessions(id,title,working_directory,model,created_at,last_activity_at,hidden) VALUES
+             ('d1','Test','/w','swe-1',1790000000,1790000100,0)",
+            [],
+        )
+        .unwrap();
+        d.node("d1", 1, None, json!({"role":"user","content":"hi"}), 1790000001);
+        d.node(
+            "d1",
+            2,
+            Some(1),
+            json!({"role":"assistant","content":"ok","metadata":{"generation_model":"swe-1.5"}}),
+            1790000002,
+        );
+        d.leaf("d1", 2);
+        let a = Devin { db: d.db.clone() };
+        let out1 = a.read(&d.db, None).unwrap();
+        assert_eq!(group(out1.batch)["d1"].meta.model.as_deref(), Some("swe-1.5"));
+
+        // A new user row arrives while sessions.model is still 'swe-1': must NOT revert model to 'swe-1'.
+        d.node("d1", 3, Some(2), json!({"role":"user","content":"next"}), 1790000003);
+        d.leaf("d1", 3);
+        let out2 = a.read(&d.db, Some(&out1.cursor)).unwrap();
+        assert!(!out2.reset);
+        assert_eq!(group(out2.batch)["d1"].meta.model, None);
+
+        // User switches sessions.model in place with no new messages: follow must emit the new model.
+        d.w.execute("UPDATE sessions SET model='swe-2' WHERE id='d1'", []).unwrap();
+        let out3 = a.read(&d.db, Some(&out2.cursor)).unwrap();
+        assert!(!out3.reset);
+        assert_eq!(group(out3.batch)["d1"].meta.model.as_deref(), Some("swe-2"));
     }
 }

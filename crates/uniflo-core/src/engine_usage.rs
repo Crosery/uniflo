@@ -99,10 +99,16 @@ impl Engine {
     pub fn session_usage(&self, key: &str) -> Result<SessionUsageDetail> {
         self.pricing.refresh();
         let p = self.pricing.current();
-        let (src, model) = {
+        let (adapter, src, id, archived, model) = {
             let st = self.state.read().unwrap();
             let e = st.sessions.get(key).ok_or_else(|| anyhow!("unknown session {key}"))?;
-            (e.src.clone(), e.session.model.clone())
+            (
+                self.adapters[e.adapter].clone(),
+                e.src.clone(),
+                e.session.id.clone(),
+                e.archive.is_some(),
+                e.session.model.clone(),
+            )
         };
         {
             let u = self.usage.read().unwrap();
@@ -111,12 +117,19 @@ impl Engine {
                 return Ok(l.detail(key, &p));
             }
         }
-        let evs = self.history(key, &HistoryQuery { before: None, limit: usize::MAX / 2 })?;
         let mut l = Ledger::default();
         let mut names = Names::default();
-        l.apply(&Record::Meta(MetaPatch { model, ..Default::default() }), &mut names, &p);
-        for e in evs {
-            l.apply(&Record::Event(e), &mut names, &p);
+        if archived {
+            l.apply(&Record::Meta(MetaPatch { model, ..Default::default() }), &mut names, &p);
+            for e in Self::archived_history(&src, &HistoryQuery { before: None, limit: usize::MAX / 2 })? {
+                l.apply(&Record::Event(e), &mut names, &p);
+            }
+        } else {
+            adapter.read_all(&src, std::slice::from_ref(&id), &mut |sid, rec| {
+                if sid == id {
+                    l.apply(&rec, &mut names, &p);
+                }
+            })?;
         }
         Ok(l.detail(key, &p))
     }
@@ -227,10 +240,12 @@ impl Engine {
                 let harness = self.adapters[s.adapter].info().id;
                 let ids: Vec<String> =
                     s.keys.iter().filter_map(|k| st.sessions.get(k)).map(|e| e.session.id.clone()).collect();
-                (s.adapter, harness, ids)
+                let model_revs: HashMap<String, u64> =
+                    s.keys.iter().filter_map(|k| st.sessions.get(k).map(|e| (k.clone(), e.model_rev))).collect();
+                (s.adapter, harness, ids, model_revs)
             })
         };
-        let Some((adapter, harness, ids)) = known else {
+        let Some((adapter, harness, ids, model_revs)) = known else {
             let mut u = self.usage.write().unwrap();
             if u.remove_source(path).is_some() {
                 self.note_usage_change(&u);
@@ -279,7 +294,7 @@ impl Engine {
         if self.usage_progress().ready {
             self.usage_settled.store(true, Ordering::Relaxed);
         }
-        self.refresh_sessions(&keys, publish);
+        self.refresh_sessions_inner(&keys, Some(&model_revs), publish);
     }
 
     /// Full reads on a few background threads; each finished path is reported on `done`.
@@ -404,26 +419,58 @@ impl Engine {
     /// Write ledger totals into the session snapshots, and the family totals above them;
     /// `publish` sends `session` envelopes for every session that changed.
     pub(super) fn refresh_sessions(&self, keys: &[String], publish: bool) {
+        self.refresh_sessions_inner(keys, None, publish);
+    }
+
+    /// Like [`refresh_sessions`], and when `model_revs` holds the per-session `model_rev` captured
+    /// before a full `read_all`, also reconciles `Session.model` from the authoritative
+    /// full-transcript ledger (healing mid-file switches or models missed by head+tail summary scans
+    /// without clobbering a newer live model update, and unaffected by concurrent `family` / `live`
+    /// `rev` bumps).
+    fn refresh_sessions_inner(&self, keys: &[String], model_revs: Option<&HashMap<String, u64>>, publish: bool) {
         if keys.is_empty() {
             return;
         }
         let p = self.pricing.current();
-        let sums: Vec<(&String, _)> = {
+        let sums: Vec<(&String, _, Option<String>)> = {
             let u = self.usage.read().unwrap();
-            keys.iter().map(|k| (k, u.view(k).and_then(|l| l.summary(&p)).map(Box::new))).collect()
+            keys.iter()
+                .map(|k| {
+                    let view = u.view(k);
+                    let sum = view.as_ref().and_then(|l| l.summary(&p)).map(Box::new);
+                    let model = view
+                        .as_ref()
+                        .and_then(|l| l.model.as_deref())
+                        .filter(|m| !m.trim().is_empty() && *m != "<synthetic>")
+                        .map(str::to_owned);
+                    (k, sum, model)
+                })
+                .collect()
         };
         let mut out = Vec::new();
         let mut any_changed = false;
         {
             let mut st = self.state.write().unwrap();
             let mut moved: Vec<String> = Vec::new();
-            for (k, sum) in sums {
-                if let Some(e) = st.sessions.get_mut(k)
-                    && e.session.usage != sum
-                {
-                    Arc::make_mut(&mut e.session).usage = sum;
-                    e.rev = e.rev.wrapping_add(1);
-                    moved.push(k.clone());
+            for (k, sum, model) in sums {
+                if let Some(e) = st.sessions.get_mut(k) {
+                    let mut changed = false;
+                    if e.session.usage != sum {
+                        Arc::make_mut(&mut e.session).usage = sum;
+                        changed = true;
+                    }
+                    if let Some(m) = model
+                        && e.session.model.as_deref() != Some(m.as_str())
+                        && (e.session.model.is_none() || model_revs.is_some_and(|r| r.get(k) == Some(&e.model_rev)))
+                    {
+                        Arc::make_mut(&mut e.session).model = Some(m);
+                        e.model_rev = e.model_rev.wrapping_add(1);
+                        changed = true;
+                    }
+                    if changed {
+                        e.rev = e.rev.wrapping_add(1);
+                        moved.push(k.clone());
+                    }
                 }
             }
             // A session's totals are part of its own family and of every family above it.

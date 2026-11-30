@@ -75,6 +75,7 @@ impl Engine {
         let mut e = Entry {
             key_arc,
             rev: self.state_gen.load(Ordering::Relaxed),
+            model_rev: 0,
             session: Arc::new(session),
             tracker_since: tracker.since,
             turn_ended: false,

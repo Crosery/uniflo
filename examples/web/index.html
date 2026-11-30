@@ -3249,7 +3249,7 @@ function paintTab(t = shownTab()) {
 }
 // The selected session changed (live envelope or a fresh select): totals repaint at once, the
 // trajectory is refetched at most every 1.2 s while the session keeps writing.
-const trajSig = (s) => `${s.updated_at}|${s.status}|${s.usage?.steps ?? 0}|${s.family?.steps ?? 0}|${s.family?.sessions ?? 0}`;
+const trajSig = (s) => `${s.updated_at}|${s.status}|${s.model ?? ""}|${s.usage?.steps ?? 0}|${s.family?.steps ?? 0}|${s.family?.sessions ?? 0}`;
 function detailChanged(s) {
   if (TR.key !== s.key) resetTraj(s.key);
   const sig = trajSig(s);

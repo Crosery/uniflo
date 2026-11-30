@@ -315,13 +315,13 @@ fn telemetry_model(v: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn pick_model(models: &[(String, String, i64)], sid: &str) -> Option<String> {
-    models.iter().filter(|(s, _, _)| s == sid).max_by_key(|(_, _, t)| *t).map(|(_, m, _)| m.clone())
+fn pick_model(models: &[(String, String, i64, i64)], sid: &str) -> Option<String> {
+    models.iter().filter(|(s, _, _, _)| s == sid).max_by_key(|(_, _, t, id)| (*t, *id)).map(|(_, m, _, _)| m.clone())
 }
 
 /// `open`: the row's turn is still accepted, so emitted events are stream snapshots
 /// (partial) and will be re-emitted when the payload is rewritten in place.
-fn expand(m: Msg, open: bool, out: &mut Vec<Pending>, models: &mut Vec<(String, String, i64)>, batch: &mut Batch) {
+fn expand(m: Msg, open: bool, out: &mut Vec<Pending>, models: &mut Vec<(String, String, i64, i64)>, batch: &mut Batch) {
     let Some(data) = m.data else {
         batch.bad_lines += 1;
         return;
@@ -346,6 +346,7 @@ fn expand(m: Msg, open: bool, out: &mut Vec<Pending>, models: &mut Vec<(String, 
             if let Some(t) = v.get("thinking_content").map(text_of).filter(|t| !t.trim().is_empty()) {
                 out.push(stream(Pending::new(&m.sid, m.ts, slot, format!("{base}:r"), Body::Reasoning { text: t })));
             }
+            let model = telemetry_model(&v);
             let t = text_of(content);
             if !t.trim().is_empty() {
                 out.push(stream(Pending::new(
@@ -353,7 +354,7 @@ fn expand(m: Msg, open: bool, out: &mut Vec<Pending>, models: &mut Vec<(String, 
                     m.ts,
                     slot,
                     base.clone(),
-                    Body::AssistantMessage { text: t, model: None },
+                    Body::AssistantMessage { text: t, model: model.clone() },
                 )));
             }
             if let Some(calls) = v.get("tool_calls").and_then(Value::as_array) {
@@ -398,19 +399,19 @@ fn expand(m: Msg, open: bool, out: &mut Vec<Pending>, models: &mut Vec<(String, 
                     output: num(u, "output_tokens"),
                     cache_read: num(u, "cache_read"),
                     cache_write: num(u, "cache_write"),
-                    model: telemetry_model(&v),
+                    model: model.clone(),
                     ..Default::default()
                 };
-                if usage != Usage::default() {
+                if usage.input + usage.output + usage.cache_read + usage.cache_write > 0 {
                     out.push(stream(Pending::new(&m.sid, m.ts, slot, format!("{base}:u"), Body::Usage(usage))));
                 }
             }
-            if let Some(model) = telemetry_model(&v) {
-                models.push((m.sid.clone(), model, m.ts));
+            if let Some(model) = model {
+                models.push((m.sid.clone(), model, m.ts, m.id));
             }
         }
         None => match diag_model(content) {
-            Some(model) => models.push((m.sid.clone(), model, m.ts)),
+            Some(model) => models.push((m.sid.clone(), model, m.ts, m.id)),
             None => {
                 if v.get("msg_type").and_then(Value::as_i64) != Some(3) {
                     batch.unknown.push("msg_type".into());
@@ -494,7 +495,7 @@ impl MiniMax {
             let (n, nt) = if s.hot { (HOT_WINDOW, HOT_TURNS) } else { (COLD_WINDOW, COLD_TURNS) };
             let mut patch = s.patch;
             let tids = accepted.get(&s.id).cloned().unwrap_or_default();
-            let mut models: Vec<(String, String, i64)> = Vec::new();
+            let mut models: Vec<(String, String, i64, i64)> = Vec::new();
             let mut rows = messages(
                 c,
                 "WHERE session_id=?1 AND role IS NOT NULL AND id<=?2 ORDER BY created_at_ms DESC, id DESC LIMIT ?3",
@@ -538,7 +539,7 @@ impl MiniMax {
     fn follow(&self, c: &Connection, sc: &Schema, prev: &State, mut st: State) -> Result<ReadOutput> {
         let mut batch = Batch::default();
         let mut pending = Vec::new();
-        let mut models: Vec<(String, String, i64)> = Vec::new();
+        let mut models: Vec<(String, String, i64, i64)> = Vec::new();
         let mut next: Vec<OpenRow> = Vec::new();
         let open_ids = open_turns(c)?;
         let open_turns: HashSet<&str> = open_ids.iter().map(|(_, t)| t.as_str()).collect();
@@ -595,7 +596,7 @@ impl MiniMax {
             metas.insert(s.id.clone());
             batch.items.push((s.id, Record::Meta(patch)));
         }
-        for sid in models.iter().map(|(s, _, _)| s.clone()).collect::<HashSet<_>>() {
+        for sid in models.iter().map(|(s, _, _, _)| s.clone()).collect::<HashSet<_>>() {
             if !metas.contains(&sid) {
                 let model = pick_model(&models, &sid);
                 batch.items.push((sid, Record::Meta(MetaPatch { model, ..Default::default() })));
@@ -644,6 +645,76 @@ impl Adapter for MiniMax {
             }
             (cur, _) => self.summary(&c, &sc, st, cur.is_some()),
         }
+    }
+
+    fn read_all(&self, src: &Path, ids: &[String], sink: &mut dyn FnMut(&str, Record)) -> Result<Cursor> {
+        let c = open_ro(src)?;
+        c.execute_batch("BEGIN")?;
+        let sc = Schema::load(&c)?;
+        let (wal_size, wal_mtime) = wal_sig(src);
+        let max = |sql: &str| -> Result<i64> { Ok(c.query_row(sql, [], |r| r.get(0))?) };
+        let open_ids = open_turns(&c)?;
+        let open_set: HashSet<&str> = open_ids.iter().map(|(_, t)| t.as_str()).collect();
+        let mut st = State {
+            row_id: max("SELECT COALESCE(MAX(id),0) FROM local_runtime_message_rows")?,
+            turn_row: max("SELECT COALESCE(MAX(rowid),0) FROM local_runtime_turn_ingress")?,
+            sess_ms: max("SELECT COALESCE(MAX(updated_at_ms),0) FROM local_runtime_sessions")?,
+            wal_size,
+            wal_mtime,
+            open: Vec::new(),
+            turns: open_ids.iter().map(|(_, t)| t.clone()).collect(),
+        };
+        let want: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        for s in sessions(&c, &sc, "ORDER BY updated_at_ms DESC LIMIT ?1", &[&MAX_SESSIONS])? {
+            if want.is_empty() || want.contains(s.id.as_str()) {
+                sink(&s.id, Record::Meta(s.patch));
+            }
+        }
+        for id in ids {
+            let mut items: Vec<(i64, i64, Record)> = Vec::new();
+            let mut batch = Batch::default();
+            for m in
+                messages(&c, "WHERE session_id=?1 AND id<=?2 ORDER BY created_at_ms ASC, id ASC", &[id, &st.row_id])?
+            {
+                let open = !m.turn.is_empty() && open_set.contains(m.turn.as_str());
+                if open && m.role.as_deref() == Some("assistant") {
+                    st.open.push(OpenRow { id: m.id, hash: hash_of(&m) });
+                }
+                let mut pending = Vec::new();
+                let mut models = Vec::new();
+                let row_id = m.id;
+                let row_pos = m.ts * 1024 + (1 + m.id.rem_euclid(1021));
+                expand(m, open, &mut pending, &mut models, &mut batch);
+                for (_, model, _, _) in models {
+                    items.push((
+                        row_pos,
+                        row_id * 2,
+                        Record::Meta(MetaPatch { model: Some(model), ..Default::default() }),
+                    ));
+                }
+                for p in pending {
+                    let pos = p.pos;
+                    let (_, ev) = p.into_event();
+                    items.push((pos, row_id * 2 + 1, Record::Event(ev)));
+                }
+            }
+            for t in turns(&c, "WHERE session_id=?1 ORDER BY accepted_at_ms ASC, rowid ASC", &[id])? {
+                let start = t.start();
+                let pos = start.pos;
+                items.push((pos, 0, Record::Event(start.into_event().1)));
+                if let Some(end) = t.end() {
+                    let pos = end.pos;
+                    items.push((pos, i64::MAX, Record::Event(end.into_event().1)));
+                }
+            }
+            items.sort_by_key(|(pos, ord, _)| (*pos, *ord));
+            for (_, _, rec) in items {
+                sink(id, rec);
+            }
+        }
+        st.open.sort_by_key(|o| o.id);
+        st.open.drain(..st.open.len().saturating_sub(OPEN_CAP));
+        Ok(self.cursor_for(st))
     }
 
     fn history(&self, src: &Path, session_id: &str, q: &HistoryQuery) -> Result<Vec<Event>> {
@@ -1094,5 +1165,61 @@ mod tests {
         let g = group(out.batch);
         assert_eq!(kinds(&g["s1"].events), ["user_message"]);
         assert!(g["bare"].events.is_empty());
+    }
+
+    #[test]
+    fn read_all_replays_diag_model_switches_and_populates_assistant_model() {
+        let d = db();
+        d.session("s1", T0);
+        d.turn("t1", "s1", "completed", T0 + 1, Some(T0 + 50));
+        d.row(
+            "s1",
+            "d1",
+            None,
+            T0 + 2,
+            r#"{"msg_type":3,"msg_content":"{\"kind\":\"model_phase_started\",\"modelId\":\"mm-1\"}"}"#,
+        );
+        d.arrow(
+            "s1",
+            "a1",
+            "t1",
+            T0 + 10,
+            &json!({"role":"assistant","msg_content":"first","usage":{"input_tokens":0,"output_tokens":0,"cache_read":80}}).to_string(),
+        );
+        d.turn("t2", "s1", "completed", T0 + 60, Some(T0 + 100));
+        d.row(
+            "s1",
+            "d2",
+            None,
+            T0 + 61,
+            r#"{"msg_type":3,"msg_content":"{\"kind\":\"model_phase_started\",\"modelId\":\"mm-2\"}"}"#,
+        );
+        d.arrow(
+            "s1",
+            "a2",
+            "t2",
+            T0 + 70,
+            &json!({"role":"assistant","msg_content":"second","context_usage_telemetry":{"model":"mm-2b"}}).to_string(),
+        );
+
+        let mut models = Vec::new();
+        let mut assistant_models = Vec::new();
+        let mut cache_usage = 0usize;
+        d.ad.read_all(&d.db, &["s1".into()], &mut |_, rec| match rec {
+            Record::Meta(m) => {
+                if let Some(model) = m.model {
+                    models.push(model);
+                }
+            }
+            Record::Event(e) => match e.body {
+                Body::AssistantMessage { model, .. } => assistant_models.push(model),
+                Body::Usage(u) if u.cache_read == 80 => cache_usage += 1,
+                _ => {}
+            },
+        })
+        .unwrap();
+        assert_eq!(models, ["mm-1", "mm-2", "mm-2b"]);
+        assert_eq!(assistant_models, [None, Some("mm-2b".into())]);
+        assert_eq!(cache_usage, 1);
     }
 }

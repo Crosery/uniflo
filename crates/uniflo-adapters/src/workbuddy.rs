@@ -92,6 +92,9 @@ impl LineDecoder for WorkBuddy {
                 other => cx.unknown(format!("message.role={other}")),
             },
             "function_call" => {
+                if let Some(m) = provider_model(v) {
+                    cx.meta().model = Some(m);
+                }
                 let body = Body::ToolCall {
                     call_id: str_of(v, "callId").unwrap_or("").to_owned(),
                     name: str_of(v, "name").unwrap_or("").to_owned(),
@@ -101,6 +104,9 @@ impl LineDecoder for WorkBuddy {
                 usage(v, &id, t, cx);
             }
             "function_call_result" => {
+                if let Some(m) = provider_model(v) {
+                    cx.meta().model = Some(m);
+                }
                 let mut output = match v.get("output") {
                     Some(o @ Value::Object(_)) => o.get("text").map(text_of).unwrap_or_default(),
                     Some(o) => text_of(o),
@@ -121,6 +127,9 @@ impl LineDecoder for WorkBuddy {
                 cx.emit(id, t, body);
             }
             "reasoning" => {
+                if let Some(m) = provider_model(v) {
+                    cx.meta().model = Some(m);
+                }
                 let text = text_of(v.get("rawContent").unwrap_or(&Value::Null));
                 cx.emit(id, t, Body::Reasoning { text });
             }
@@ -223,9 +232,16 @@ fn user(v: &Value, id: String, t: i64, cx: &mut Cx<'_, ()>) {
     }
 }
 
+fn provider_model(v: &Value) -> Option<String> {
+    let pd = v.get("providerData")?;
+    string_of(pd, "model")
+        .or_else(|| string_of(pd, "requestModelName"))
+        .map(|m| m.trim().to_owned())
+        .filter(|m| !m.is_empty())
+}
+
 fn assistant(v: &Value, id: String, t: i64, cx: &mut Cx<'_, ()>) {
-    let pd = v.get("providerData").unwrap_or(&Value::Null);
-    let model = string_of(pd, "model").or_else(|| string_of(pd, "requestModelName"));
+    let model = provider_model(v);
     if let Some(m) = &model {
         cx.meta().model = Some(m.clone());
     }
@@ -274,7 +290,7 @@ fn usage(v: &Value, id: &str, t: i64, cx: &mut Cx<'_, ()>) {
     } else {
         return;
     };
-    let model = string_of(pd, "model").or_else(|| string_of(pd, "requestModelName")).filter(|m| !m.trim().is_empty());
+    let model = provider_model(v);
     let usage = Usage {
         input: input.saturating_sub(cached),
         output: output_with_reasoning(output, reasoning),
@@ -483,5 +499,22 @@ mod tests {
         fx.write("sessions/2.json", &json!({"pid": 9_999_999, "sessionId": "dead"}).to_string());
         let live = uniflo_core::Adapter::live(&a).unwrap();
         assert_eq!(live, vec![LiveSession { id: "me".into(), pid: std::process::id(), status: None }]);
+    }
+
+    #[test]
+    fn function_call_and_reasoning_update_session_model() {
+        let fx = Fixture::new();
+        let a = wb(&fx);
+        let mut s = rec(
+            "a1",
+            json!({"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}],"providerData":{"model":"m-1"}}),
+        );
+        s += &rec(
+            "f1",
+            json!({"type":"function_call","callId":"c1","name":"Bash","arguments":"{}","providerData":{"model":"m-2","usage":{"inputTokens":10,"outputTokens":5}}}),
+        );
+        let p = fx.write("projects/-w/s-switch.jsonl", &s);
+        let r = fx.index(&a, &p);
+        assert_eq!(r.meta.model.as_deref(), Some("m-2"));
     }
 }

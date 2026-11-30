@@ -216,13 +216,23 @@ impl Antigravity {
     }
 
     fn resolve_step(&self, src: &Path, step: i64, v: &Value, need_db: bool) -> (Option<String>, Option<DbStep>) {
-        let inline_model = str_of(v, "model").map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-        let db_step = if step >= 0 && (need_db || inline_model.is_none()) {
+        let raw_inline = str_of(v, "model").map(str::trim).filter(|s| !s.is_empty());
+        let (resolved_inline, is_placeholder) = match raw_inline {
+            Some(raw) => match resolve_placeholder_model(raw) {
+                Some(slug) => (Some(slug.to_owned()), false),
+                None if raw.starts_with("MODEL_PLACEHOLDER_") => (None, true),
+                None => (Some(raw.to_owned()), false),
+            },
+            None => (None, false),
+        };
+        let db_step = if step >= 0 && (need_db || resolved_inline.is_none()) {
             self.conv_db_for_src(src).and_then(|db| db.steps.get(&step).cloned())
         } else {
             None
         };
-        let model = inline_model.or_else(|| db_step.as_ref().and_then(|s| s.model.clone()));
+        let model = resolved_inline
+            .or_else(|| db_step.as_ref().and_then(|s| s.model.clone()))
+            .or_else(|| is_placeholder.then(|| raw_inline.unwrap().to_owned()));
         (model, db_step)
     }
 
@@ -428,6 +438,7 @@ struct PendingUsage {
     step: i64,
     ts: i64,
     model: Option<String>,
+    is_checkpoint: bool,
     input: Option<u64>,
     output: Option<u64>,
     cache_read: Option<u64>,
@@ -436,11 +447,12 @@ struct PendingUsage {
 }
 
 impl PendingUsage {
-    fn from_json(step: i64, ts: i64, model: Option<String>, v: &Value) -> Self {
+    fn from_json(step: i64, ts: i64, model: Option<String>, is_checkpoint: bool, v: &Value) -> Self {
         PendingUsage {
             step,
             ts,
             model,
+            is_checkpoint,
             input: u64_of(v, "input_tokens"),
             output: u64_of(v, "output_tokens"),
             cache_read: u64_of(v, "cache_read_tokens"),
@@ -472,6 +484,9 @@ pub struct Links {
     /// Completed planner/checkpoint steps whose `conversations/<id>.db` lacked `model_usage`
     /// when the transcript line was decoded (live WAL flush race).
     pending_usage: VecDeque<PendingUsage>,
+    /// Highest `PLANNER_RESPONSE` step whose model was emitted to `Session.model`, so older
+    /// backfilled steps or compaction `CHECKPOINT` helper calls cannot overwrite a newer model.
+    last_model_step: Option<i64>,
 }
 
 const SYSTEM_STEPS: &[&str] = &["SYSTEM_MESSAGE", "CONVERSATION_HISTORY", "DIRECTORY_RULES", "EPHEMERAL_MESSAGE"];
@@ -506,6 +521,10 @@ impl LineDecoder for Antigravity {
 
     fn max_depth(&self) -> usize {
         4
+    }
+
+    fn carry_across_gap(head: &Self::State) -> Self::State {
+        Links { last_model_step: head.last_model_step, ..Default::default() }
     }
 
     fn live(&self) -> Option<Vec<LiveSession>> {
@@ -546,8 +565,13 @@ impl LineDecoder for Antigravity {
             }
             "PLANNER_RESPONSE" => {
                 let (model, db_step) = self.resolve_step(cx.src, step, v, !running);
-                if let Some(m) = &model {
+                if let Some(m) = &model
+                    && cx.state.last_model_step.is_none_or(|prev| step >= prev)
+                {
                     cx.meta().model = Some(m.clone());
+                    if step >= 0 {
+                        cx.state.last_model_step = Some(step);
+                    }
                 }
                 if let Some(th) = v.get("thinking").map(text_of).filter(|s| !s.is_empty()) {
                     cx.emit(format!("{sid}:r"), t, Body::Reasoning { text: th }).partial = running;
@@ -585,7 +609,7 @@ impl LineDecoder for Antigravity {
                     cx.state.pending.retain(|(id, _)| !id.starts_with(&prefix));
                 }
                 if !running {
-                    emit_step_usage(v, step, &sid, t, model, db_step.as_ref(), cx);
+                    emit_step_usage(PendingUsage::from_json(step, t, model, false, v), db_step.as_ref(), cx);
                 }
                 if canceled {
                     cx.emit(format!("{sid}:end"), t, Body::TurnEnd { reason: Some("canceled".into()) });
@@ -595,12 +619,16 @@ impl LineDecoder for Antigravity {
             }
             "CHECKPOINT" => {
                 let (model, db_step) = self.resolve_step(cx.src, step, v, !running);
-                if let Some(m) = &model {
+                // Compaction checkpoints may run on a lightweight helper model; only seed the
+                // session model if no planner step has identified one yet.
+                if cx.state.last_model_step.is_none()
+                    && let Some(m) = &model
+                {
                     cx.meta().model = Some(m.clone());
                 }
                 cx.emit(sid.clone(), t, Body::System { subtype: "checkpoint".into(), text: content });
                 if !running {
-                    emit_step_usage(v, step, &sid, t, model, db_step.as_ref(), cx);
+                    emit_step_usage(PendingUsage::from_json(step, t, model, true, v), db_step.as_ref(), cx);
                 }
             }
             "ERROR_MESSAGE" => {
@@ -700,21 +728,46 @@ impl Sidecar for Antigravity {
 
         let mut model_patch = None;
         let mut events = Vec::new();
-        if !state.pending_usage.is_empty() {
+        let need_planner_model =
+            state.planner_max > 0 && state.last_model_step.is_none_or(|prev| prev < state.planner_max);
+        if !state.pending_usage.is_empty() || need_planner_model {
             let cdb = base.join("conversations").join(format!("{id}.db"));
             let db = self.conv_db(&cdb);
             let session = session_key("antigravity", id);
+            if need_planner_model && let Some(m) = db.steps.get(&state.planner_max).and_then(|s| s.model.clone()) {
+                state.last_model_step = Some(state.planner_max);
+                model_patch = Some(m);
+            }
             state.pending_usage.retain(|pu| {
                 let Some(db_step) = db.steps.get(&pu.step) else {
                     return true;
                 };
+                let model = pu
+                    .model
+                    .as_deref()
+                    .and_then(|raw| {
+                        resolve_placeholder_model(raw)
+                            .map(str::to_owned)
+                            .or_else(|| (!raw.starts_with("MODEL_PLACEHOLDER_")).then(|| raw.to_owned()))
+                    })
+                    .or_else(|| db_step.model.clone())
+                    .or_else(|| pu.model.clone());
+                if let Some(m) = &model {
+                    let allow = if pu.is_checkpoint {
+                        state.last_model_step.is_none()
+                    } else {
+                        state.last_model_step.is_none_or(|prev| pu.step >= prev)
+                    };
+                    if allow {
+                        if !pu.is_checkpoint {
+                            state.last_model_step = Some(pu.step);
+                        }
+                        model_patch = Some(m.clone());
+                    }
+                }
                 let Some(db_u) = db_step.usage.as_ref() else {
                     return true;
                 };
-                let model = pu.model.clone().or_else(|| db_step.model.clone());
-                if model.is_some() {
-                    model_patch.clone_from(&model);
-                }
                 let usage = build_usage(pu, Some(db_u), model);
                 events.push(Record::Event(Event {
                     id: format!("s{}:u", pu.step),
@@ -776,20 +829,13 @@ fn build_usage(inl: &PendingUsage, db: Option<&DbUsage>, model: Option<String>) 
     Usage { input, output, cache_read, cache_write, reasoning, model, cost_usd: None }
 }
 
-fn emit_step_usage(
-    v: &Value,
-    step: i64,
-    sid: &str,
-    t: i64,
-    model: Option<String>,
-    db_step: Option<&DbStep>,
-    cx: &mut Cx<'_, Links>,
-) {
-    let inl = PendingUsage::from_json(step, t, model.clone(), v);
+fn emit_step_usage(inl: PendingUsage, db_step: Option<&DbStep>, cx: &mut Cx<'_, Links>) {
+    let step = inl.step;
+    let t = inl.ts;
     let db_u = db_step.and_then(|s| s.usage.as_ref());
     if inl.has_any_tokens() || db_u.is_some() {
-        let usage = build_usage(&inl, db_u, model);
-        cx.emit(format!("{sid}:u"), t, Body::Usage(usage));
+        let usage = build_usage(&inl, db_u, inl.model.clone());
+        cx.emit(format!("s{step}:u"), t, Body::Usage(usage));
     }
     if step >= 0 {
         if db_u.is_some() {
@@ -991,8 +1037,10 @@ fn model_uri_slug(uri: &str) -> Option<String> {
 
 fn model_enum_slug(code: u64) -> Option<&'static str> {
     Some(match code {
+        342 => "gpt-oss-120b-medium",
         1021 => "gemini-3.1-flash-image",
         1026 => "claude-opus-4-6-thinking",
+        1035 => "claude-sonnet-4-6",
         1036 => "gemini-3.1-pro-low",
         1037 => "gemini-3.1-pro-high",
         1050 => "gemini-3.1-flash-lite-preview",
@@ -1000,12 +1048,17 @@ fn model_enum_slug(code: u64) -> Option<&'static str> {
         1072 => "gemini-3.6-flash-medium",
         1073 => "gemini-3.6-flash-low",
         1084 | 1132 | 1149 => "gemini-3.5-flash",
+        1198 => "gemini-3.5-flash-lite",
         1298 => "gemini-3.7-flash-high",
         1299 => "gemini-3.7-flash-medium",
         1300 => "gemini-3.7-flash-low",
         1318 => "gemini-3.8-flash-high",
         1319 => "gemini-3.8-flash-medium",
         1320 => "gemini-3.8-flash-low",
+        1402 => "claude-opus-5-5-high",
+        1403 => "claude-sonnet-5-5-low",
+        1404 => "claude-sonnet-5-5-medium",
+        1405 => "claude-sonnet-5-5-high",
         1417 => "gemini-4-argon-high",
         1418 => "gemini-4-argon-medium",
         1419 => "gemini-4-argon-low",
@@ -1013,11 +1066,24 @@ fn model_enum_slug(code: u64) -> Option<&'static str> {
         1437 => "gemini-4-carbon-medium",
         1438 => "gemini-4-carbon-low",
         1461 | 1525 => "gemini-4-hydrogen-high",
-        1462 => "gemini-4-hydrogen-medium",
+        1462 | 1526 => "gemini-4-hydrogen-medium",
         1463 => "gemini-4-hydrogen-low",
         1464 | 1528 => "gemini-4-hydrogen-xhigh",
+        1530 => "gemini-4-hydrogen-tiered-high",
+        1532 => "gemini-4-neon-high",
+        1535 => "gemini-4-neon-xhigh",
+        1537 => "gemini-pro-orchestrator-neon",
+        1667 => "gemini-pro-orchestrator",
+        1669 => "gemini-flash-worker-agy",
         _ => return None,
     })
+}
+
+/// Resolve Antigravity placeholder names like `MODEL_PLACEHOLDER_M535` → enum `1535` → slug.
+fn resolve_placeholder_model(raw: &str) -> Option<&'static str> {
+    let digits = raw.strip_prefix("MODEL_PLACEHOLDER_M")?;
+    let n: u64 = digits.parse().ok()?;
+    model_enum_slug(1000 + n).or_else(|| model_enum_slug(n))
 }
 
 fn resolve_db_model(usage_model: u64, gen_model: u64, info_slug: Option<&str>) -> Option<String> {
@@ -1463,7 +1529,7 @@ mod tests {
         let g1 = group(out1.batch);
         let r1 = &g1["u1"];
         assert_eq!(r1.status(), Status::Idle);
-        assert_eq!(r1.meta.model.as_deref(), Some("gemini-3.5-flash"));
+        assert_eq!(r1.meta.model.as_deref(), Some("claude-opus-4-6-thinking"));
 
         let h = a.history(&p, "u1", &HistoryQuery { before: None, limit: 100 }).unwrap();
         // Order: user_message, reasoning, assistant_message, usage, turn_end, system(checkpoint), usage
@@ -1855,5 +1921,47 @@ mod tests {
             let _ = dec.conv_db(&p);
         }
         assert!(dec.conv_dbs.read().unwrap().len() <= CONV_DB_CAP);
+    }
+
+    #[test]
+    fn placeholder_model_new_enums_and_out_of_order_pending_usage() {
+        let fx = Fixture::new();
+        let a = adapter(&fx);
+        assert_eq!(resolve_placeholder_model("MODEL_PLACEHOLDER_M535"), Some("gemini-4-neon-xhigh"));
+        assert_eq!(model_enum_slug(1535), Some("gemini-4-neon-xhigh"));
+        assert_eq!(model_enum_slug(1667), Some("gemini-pro-orchestrator"));
+        assert_eq!(model_enum_slug(1669), Some("gemini-flash-worker-agy"));
+        assert_eq!(model_enum_slug(1402), Some("claude-opus-5-5-high"));
+
+        // Step 1 arrives with no DB row yet (enters pending_usage with old model); step 2 switches
+        // to MODEL_PLACEHOLDER_M535 (= gemini-4-neon-xhigh). When step 1's DB row later flushes,
+        // sidecar() must NOT overwrite session.model back to step 1's older model.
+        let mut s = l(
+            json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-30T08:00:00Z","content":"hi"}),
+        );
+        s += &l(
+            json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-30T08:00:01Z","content":"first","model":"gemini-4-hydrogen-high"}),
+        );
+        s += &l(
+            json!({"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-30T08:00:02Z","content":"second","model":"MODEL_PLACEHOLDER_M535","input_tokens":50,"output_tokens":10}),
+        );
+        let p = fx.write("brain/m1/.system_generated/logs/transcript.jsonl", &s);
+        let out1 = a.read(&p, None).unwrap();
+        let g1 = group(out1.batch);
+        assert_eq!(g1["m1"].meta.model.as_deref(), Some("gemini-4-neon-xhigh"));
+
+        // Now flush step 1 into conversations/m1.db with old enum 1525 (gemini-4-hydrogen-high).
+        let cdb = fx.root().join("conversations/m1.db");
+        std::fs::create_dir_all(cdb.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(&cdb).unwrap();
+        conn.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);").unwrap();
+        let s1_meta = encode_step_metadata(Some(&encode_model_usage(1525, 100, 20, 0, 0, 0, 20)), 1525, None);
+        conn.execute("INSERT INTO steps (idx, metadata) VALUES (1, ?1)", [s1_meta]).unwrap();
+        drop(conn);
+
+        assert!(a.changed(&p, &out1.cursor));
+        let out2 = a.read(&p, Some(&out1.cursor)).unwrap();
+        let g2 = group(out2.batch);
+        assert_eq!(g2["m1"].meta.model, None, "older backfilled step must not emit stale model patch");
     }
 }

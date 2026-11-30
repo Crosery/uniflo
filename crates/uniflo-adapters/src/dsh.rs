@@ -107,6 +107,8 @@ struct State {
     id: Option<String>,
     /// callId → tool name, for naming results (bounded; a miss is a nicer `[tool]`).
     names: HashMap<String, String>,
+    /// Latest active model from `request/context` or `model/selection`.
+    model: Option<String>,
 }
 
 /// One decoded frame: (decompressed body — one or more whole JSONL records —,
@@ -567,10 +569,10 @@ fn decode(v: &Value, pos: usize, idx: usize, ev: &mut EventD, st: &mut State) {
                 }
             }
             if !texts.is_empty() {
-                ev.emit(mid.clone(), time, pos, Body::AssistantMessage { text: texts, model: None });
+                ev.emit(mid.clone(), time, pos, Body::AssistantMessage { text: texts, model: st.model.clone() });
             }
             if let Some(u) = d.get("usage")
-                && let Some(body) = usage(u)
+                && let Some(body) = usage(u, st.model.clone())
             {
                 ev.emit(format!("{mid}:usage"), time, pos, body);
             }
@@ -618,9 +620,10 @@ fn decode(v: &Value, pos: usize, idx: usize, ev: &mut EventD, st: &mut State) {
                 ev.meta().title = Some((rank, title));
             }
         }
-        "request/context" => {
+        "request/context" | "model/selection" => {
             if let Some(model) = string_of(d, "model") {
-                ev.meta().model = Some(model);
+                ev.meta().model = Some(model.clone());
+                st.model = Some(model);
             }
         }
         "command/run" => {
@@ -674,7 +677,6 @@ fn decode(v: &Value, pos: usize, idx: usize, ev: &mut EventD, st: &mut State) {
         | "todo/write"
         | "goal/change"
         | "plan/mode"
-        | "model/selection"
         | "team/task"
         | "team/message/queued"
         | "team/message/delivered"
@@ -690,14 +692,14 @@ fn decode(v: &Value, pos: usize, idx: usize, ev: &mut EventD, st: &mut State) {
     }
 }
 
-fn usage(u: &Value) -> Option<Body> {
+fn usage(u: &Value, model: Option<String>) -> Option<Body> {
     let g = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
     let (input, output, cache_read, cache_write, reasoning) =
         (g("inputTokens"), g("outputTokens"), g("cacheReadTokens"), g("cacheWriteTokens"), g("reasoningTokens"));
     if input + output + cache_read + cache_write + reasoning == 0 {
         return None;
     }
-    Some(Body::Usage(Usage { input, output, cache_read, cache_write, reasoning, ..Default::default() }))
+    Some(Body::Usage(Usage { input, output, cache_read, cache_write, reasoning, model, ..Default::default() }))
 }
 
 /// Keep one event per id, first position, latest content (mirrors the JSONL driver).
@@ -1124,5 +1126,25 @@ mod tests {
         let p = session(&fx, "session.jsonl.zstd", &frames(&lines[..lines.len() - 1]));
         let r = fx.index(&a, &p);
         assert_eq!(r.status(), Status::Work);
+    }
+
+    #[test]
+    fn model_selection_updates_meta_assistant_and_usage() {
+        let fx = Fixture::new();
+        let a = dsh(&fx);
+        let lines = vec![
+            json!({"type":"session","id":"s-ms","cwd":"/w","createdAt":"2026-10-01T00:00:00Z"}),
+            json!({"type":"request/context","time":"2026-10-01T00:00:01Z","data":{"model":"m-1"}}),
+            json!({"type":"model/selection","time":"2026-10-01T00:00:02Z","data":{"provider":"crosery","model":"gpt-6.1-sol"}}),
+            json!({"type":"assistant/message","time":"2026-10-01T00:00:03Z","data":{
+                "message":{"id":"a1","content":[{"type":"text","text":"switched"}]},
+                "usage":{"inputTokens":10,"outputTokens":4}
+            }}),
+        ];
+        let p = session(&fx, "session.jsonl.zstd", &frames(&lines));
+        let r = fx.index(&a, &p);
+        assert_eq!(r.meta.model.as_deref(), Some("gpt-6.1-sol"));
+        assert!(matches!(&r.events[0].body, Body::AssistantMessage { model: Some(m), .. } if m == "gpt-6.1-sol"));
+        assert!(matches!(&r.events[1].body, Body::Usage(u) if u.model.as_deref() == Some("gpt-6.1-sol")));
     }
 }

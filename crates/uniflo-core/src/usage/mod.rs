@@ -241,7 +241,7 @@ impl Ledger {
     pub fn apply(&mut self, rec: &Record, names: &mut Names, p: &Loaded) -> bool {
         match rec {
             Record::Meta(m) => {
-                if let Some(model) = m.model.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(model) = m.model.as_deref().filter(|s| !s.trim().is_empty() && *s != "<synthetic>") {
                     self.model = Some(names.get(model));
                 }
                 false
@@ -281,12 +281,18 @@ impl Ledger {
             Body::Usage(u) => {
                 self.open = false;
                 let id = id_hash(&e.id);
-                let model = u.model.as_deref().filter(|s| !s.is_empty()).map(|m| names.get(m));
+                let model =
+                    u.model.as_deref().filter(|s| !s.trim().is_empty() && *s != "<synthetic>").map(|m| names.get(m));
+                if self.model.is_none()
+                    && let Some(m) = &model
+                {
+                    self.model = Some(m.clone());
+                }
                 let mut step = Step {
                     event: (0, 0),
                     ts: e.ts,
                     turn: self.turn,
-                    model: model.or_else(|| self.model.clone()),
+                    model: model.clone().or_else(|| self.model.clone()),
                     input: u.input,
                     output: u.output,
                     cache_read: u.cache_read,
@@ -303,7 +309,7 @@ impl Ledger {
                         self.totals.sub_step(old);
                         step.event = old.event;
                         step.turn = old.turn;
-                        if u.model.is_none() {
+                        if model.is_none() {
                             step.model = old.model.clone().or(step.model);
                             step.price(p);
                         }
@@ -322,7 +328,7 @@ impl Ledger {
                 true
             }
             Body::AssistantMessage { model, .. } => {
-                if let Some(m) = model.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(m) = model.as_deref().filter(|s| !s.trim().is_empty() && *s != "<synthetic>") {
                     self.model = Some(names.get(m));
                 }
                 self.open = false;

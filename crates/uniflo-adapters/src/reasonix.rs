@@ -5,23 +5,33 @@
 //! snapshot and is deliberately not a source). Event ids derive from the message index so a
 //! `replace` row upserts the messages it rewrites.
 
-use crate::common::under_any;
+use crate::common::{Sidecar, WithSidecars, under_any};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uniflo_core::util::{home, json_arg, str_of, string_of, ts};
-use uniflo_core::{Adapter, Cx, HarnessInfo, JsonlAdapter, LineDecoder, SourceId};
+use uniflo_core::{Adapter, Cx, HarnessInfo, LineDecoder, MetaPatch, Record, SourceId};
 use uniflo_schema::Body;
 
 pub struct Reasonix {
     roots: Vec<PathBuf>,
 }
 
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct State {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    meta_model: Option<String>,
+}
+
 pub fn adapters() -> Vec<Arc<dyn Adapter>> {
-    vec![Arc::new(JsonlAdapter::new(Reasonix { roots: vec![home().join(".reasonix/projects")] }))]
+    vec![Arc::new(WithSidecars::new(Reasonix { roots: vec![home().join(".reasonix/projects")] }))]
 }
 
 const SUFFIX: &str = ".events.jsonl";
+const META_SUFFIX: &str = ".jsonl.meta";
 
 /// `20260801-022448.055723000-deepseek-v4-flash` → `deepseek-v4-flash`.
 fn model_from_stem(stem: &str) -> Option<&str> {
@@ -29,9 +39,24 @@ fn model_from_stem(stem: &str) -> Option<&str> {
     (!m.is_empty()).then_some(m)
 }
 
+fn meta_path(src: &Path) -> Option<PathBuf> {
+    let stem = src.file_name()?.to_str()?.strip_suffix(SUFFIX)?;
+    Some(src.with_file_name(format!("{stem}{META_SUFFIX}")))
+}
+
+fn read_meta_sidecar(src: &Path) -> (Option<String>, Option<String>) {
+    let stem = src.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(SUFFIX)).unwrap_or("");
+    let fallback = model_from_stem(stem).map(str::to_owned);
+    let meta =
+        meta_path(src).and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let model = meta.as_ref().and_then(|m| string_of(m, "model")).or(fallback);
+    let title = meta.as_ref().and_then(|m| string_of(m, "topic_title"));
+    (model, title)
+}
+
 impl LineDecoder for Reasonix {
-    /// Whether the sidecar metadata was already applied.
-    type State = bool;
+    /// Current model name from `<stem>.jsonl.meta`, per-message `model`, or filename stem.
+    type State = State;
 
     fn info(&self) -> HarnessInfo {
         HarnessInfo { id: "reasonix", name: "Reasonix" }
@@ -57,10 +82,21 @@ impl LineDecoder for Reasonix {
         Some(SourceId { id, parent: None })
     }
 
-    fn decode(&self, v: &Value, cx: &mut Cx<'_, bool>) {
-        if !*cx.state {
-            *cx.state = true;
-            sidecar(cx);
+    fn carry_across_gap(head: &Self::State) -> Self::State {
+        head.clone()
+    }
+
+    fn decode(&self, v: &Value, cx: &mut Cx<'_, State>) {
+        if cx.state.model.is_none() {
+            let (model, title) = read_meta_sidecar(cx.src);
+            if let Some(model) = model {
+                cx.state.meta_model = Some(model.clone());
+                cx.state.model = Some(model.clone());
+                cx.meta().model = Some(model);
+            }
+            if let Some(title) = title {
+                cx.meta().title = Some((2, title));
+            }
         }
         let kind = str_of(v, "type").unwrap_or("");
         let base = match kind {
@@ -80,23 +116,36 @@ impl LineDecoder for Reasonix {
     }
 }
 
-/// Title/model from `<stem>.jsonl.meta`, falling back to the model in the file name.
-fn sidecar(cx: &mut Cx<'_, bool>) {
-    let stem = cx.src.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(SUFFIX)).unwrap_or("");
-    let fallback = model_from_stem(stem).map(str::to_owned);
-    let meta = std::fs::read(cx.src.with_file_name(format!("{stem}.jsonl.meta")))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    let model = meta.as_ref().and_then(|m| string_of(m, "model")).or(fallback);
-    if let Some(model) = model {
-        cx.meta().model = Some(model);
+impl Sidecar for Reasonix {
+    fn transcript_of(&self, path: &Path) -> Option<PathBuf> {
+        let name = path.file_name()?.to_str()?;
+        let stem = name.strip_suffix(META_SUFFIX)?;
+        let t = path.with_file_name(format!("{stem}{SUFFIX}"));
+        (self.is_source(&t) && t.is_file()).then_some(t)
     }
-    if let Some(title) = meta.as_ref().and_then(|m| string_of(m, "topic_title")) {
-        cx.meta().title = Some((2, title));
+
+    fn sidecars(&self, src: &Path) -> Vec<PathBuf> {
+        meta_path(src).into_iter().collect()
+    }
+
+    fn sidecar(&self, src: &Path, state: &mut State) -> Vec<Record> {
+        let (model, title) = read_meta_sidecar(src);
+        let changed = model.is_some() && model != state.meta_model;
+        let emit_model = if state.model.is_none() || changed {
+            if let Some(m) = &model {
+                state.meta_model = Some(m.clone());
+                state.model = Some(m.clone());
+            }
+            model
+        } else {
+            None
+        };
+        let patch = MetaPatch { title: title.map(|t| (2, t)), model: emit_model, ..Default::default() };
+        if patch.is_empty() { Vec::new() } else { vec![Record::Meta(patch)] }
     }
 }
 
-fn message(m: &Value, idx: u64, row_ts: i64, cx: &mut Cx<'_, bool>) {
+fn message(m: &Value, idx: u64, row_ts: i64, cx: &mut Cx<'_, State>) {
     let id = format!("m{idx}");
     let t = m.get("createdAt").and_then(ts).unwrap_or(row_ts);
     let content = str_of(m, "content").unwrap_or("");
@@ -117,11 +166,19 @@ fn message(m: &Value, idx: u64, row_ts: i64, cx: &mut Cx<'_, bool>) {
             cx.emit(id, t, body);
         }
         "assistant" => {
+            if let Some(model) = string_of(m, "model") {
+                cx.state.model = Some(model.clone());
+                cx.meta().model = Some(model);
+            }
             if let Some(r) = string_of(m, "reasoning_content") {
                 cx.emit(format!("{id}:r"), t, Body::Reasoning { text: r });
             }
             if !content.is_empty() {
-                cx.emit(format!("{id}:t"), t, Body::AssistantMessage { text: content.to_owned(), model: None });
+                cx.emit(
+                    format!("{id}:t"),
+                    t,
+                    Body::AssistantMessage { text: content.to_owned(), model: cx.state.model.clone() },
+                );
             }
             let calls = m.get("tool_calls").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
             for (j, c) in calls.iter().enumerate() {
@@ -147,8 +204,8 @@ mod tests {
     use serde_json::json;
     use uniflo_schema::Status;
 
-    fn rx(fx: &Fixture) -> JsonlAdapter<Reasonix> {
-        JsonlAdapter::new(Reasonix { roots: vec![fx.root().join("projects")] })
+    fn rx(fx: &Fixture) -> WithSidecars<Reasonix> {
+        WithSidecars::new(Reasonix { roots: vec![fx.root().join("projects")] })
     }
 
     fn row(ty: &str, idx: u64, msgs: Value) -> String {
@@ -240,8 +297,46 @@ mod tests {
         }
         assert_eq!(uniflo_core::Adapter::discover(&a), vec![ev.clone()]);
         assert_eq!(
-            a.decoder.identify(&ev),
+            a.inner.decoder.identify(&ev),
             Some(SourceId { id: "20261002-120000.000000000-model-x".into(), parent: None })
         );
+    }
+
+    #[test]
+    fn meta_sidecar_switch_and_per_message_model_update_on_follow() {
+        let fx = Fixture::new();
+        let a = rx(&fx);
+        let meta = "projects/-w/sessions/20261002-120000.000000000-model-x.jsonl.meta";
+        fx.write(meta, &json!({"model":"vendor/model-a"}).to_string());
+        let p = fx.write(
+            SRC,
+            &(row("append", 0, json!([{"role":"user","content":"hi"}]))
+                + &row("append", 1, json!([{"role":"assistant","content":"first"}]))),
+        );
+        let out1 = uniflo_core::Adapter::read(&a, &p, None).unwrap();
+        let g1 = crate::common::testkit::group(out1.batch);
+        assert_eq!(g1["20261002-120000.000000000-model-x"].meta.model.as_deref(), Some("vendor/model-a"));
+        assert!(matches!(
+            &g1["20261002-120000.000000000-model-x"].events[1].body,
+            Body::AssistantMessage { model, .. } if model.as_deref() == Some("vendor/model-a")
+        ));
+
+        // Sidecar changes without new transcript lines.
+        fx.write(meta, &json!({"model":"vendor/model-b-v2"}).to_string());
+        assert_eq!(uniflo_core::Adapter::source_for(&a, &fx.root().join(meta)), Some(p.clone()));
+        assert!(uniflo_core::Adapter::changed(&a, &p, &out1.cursor));
+        let out2 = uniflo_core::Adapter::read(&a, &p, Some(&out1.cursor)).unwrap();
+        let g2 = crate::common::testkit::group(out2.batch);
+        assert_eq!(g2["20261002-120000.000000000-model-x"].meta.model.as_deref(), Some("vendor/model-b-v2"));
+
+        // Per-message model on a later turn wins too.
+        fx.append(&p, &row("append", 2, json!([{"role":"assistant","content":"second","model":"vendor/model-c"}])));
+        let out3 = uniflo_core::Adapter::read(&a, &p, Some(&out2.cursor)).unwrap();
+        let g3 = crate::common::testkit::group(out3.batch);
+        assert_eq!(g3["20261002-120000.000000000-model-x"].meta.model.as_deref(), Some("vendor/model-c"));
+        assert!(matches!(
+            &g3["20261002-120000.000000000-model-x"].events[0].body,
+            Body::AssistantMessage { model, .. } if model.as_deref() == Some("vendor/model-c")
+        ));
     }
 }

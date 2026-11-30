@@ -175,6 +175,10 @@ impl LineDecoder for Kimi {
         str_of(record, "type") == Some("turn.prompt")
     }
 
+    fn carry_across_gap(head: &Self::State) -> Self::State {
+        State { model: head.model.clone(), ..Default::default() }
+    }
+
     fn decode(&self, v: &Value, cx: &mut Cx<'_, State>) {
         let t = v.get("time").and_then(ts).unwrap_or(0);
         match str_of(v, "type").unwrap_or("") {
@@ -183,7 +187,7 @@ impl LineDecoder for Kimi {
                 if let Some(cwd) = string_of(v, "cwd") {
                     cx.meta().cwd = Some(cwd);
                 }
-                if let Some(m) = string_of(v, "modelAlias") {
+                if let Some(m) = string_of(v, "modelAlias").or_else(|| string_of(v, "model")) {
                     model(cx, m);
                 }
             }
@@ -226,13 +230,17 @@ impl LineDecoder for Kimi {
             "usage.record" => {
                 let u = v.get("usage").unwrap_or(&Value::Null);
                 let n = |a: &str, b: &str| u.get(a).or_else(|| u.get(b)).and_then(Value::as_u64).unwrap_or(0);
+                let m = string_of(v, "model");
+                if let Some(m) = &m {
+                    model(cx, m.clone());
+                }
                 let usage = Usage {
                     input: n("inputOther", "input"),
                     output: n("output", "output"),
                     cache_read: n("inputCacheRead", "cacheRead"),
                     cache_write: n("inputCacheCreation", "cacheWrite"),
                     reasoning: 0,
-                    model: string_of(v, "model").or_else(|| cx.state.model.clone()),
+                    model: m.or_else(|| cx.state.model.clone()),
                     cost_usd: None,
                 };
                 cx.emit(format!("o{}:usage", cx.pos), t, Body::Usage(usage));
@@ -690,5 +698,22 @@ mod tests {
         );
         assert!(matches!(&r.events[2].body, Body::ToolCall { input, .. } if input["cmd"] == "ls"));
         assert_eq!(r.status(), Status::Idle);
+    }
+
+    #[test]
+    fn usage_record_model_updates_session_model() {
+        let fx = Fixture::new();
+        let a = WithSidecars::new(Kimi::new(fx.root().to_path_buf()));
+        let p = fx.root().join("sessions/wd_app_1/session_u1/agents/main/wire.jsonl");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let s = format!(
+            "{}\n{}\n{}\n",
+            json!({"type":"config.update","time":1790000000000i64,"cwd":"/app","modelAlias":"gpt-6.1-sol"}),
+            json!({"type":"turn.prompt","time":1790000001000i64,"input":"hi"}),
+            json!({"type":"usage.record","time":1790000002000i64,"model":"crosery/gpt-6.1-sol","usage":{"inputOther":10,"output":5}}),
+        );
+        std::fs::write(&p, s).unwrap();
+        let r = fx.index(&a, &p);
+        assert_eq!(r.meta.model.as_deref(), Some("crosery/gpt-6.1-sol"));
     }
 }

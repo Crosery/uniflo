@@ -15,6 +15,7 @@ use anyhow::Result;
 use rusqlite::{Connection, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uniflo_core::adapter::Batch;
@@ -111,6 +112,36 @@ fn msg_done(m: &Value) -> bool {
         || m.get("error").is_some_and(|e| !e.is_null())
 }
 
+fn msg_model(m: &Value) -> Option<String> {
+    string_of(m, "modelID")
+        .or_else(|| m.pointer("/model/modelID").and_then(Value::as_str).map(str::to_owned))
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// Latest non-empty model recorded in `message.data` (`$.modelID` on assistant rows or
+/// `$.model.modelID` on user rows) per session up to `max_rowid`, in one indexed SQL pass.
+fn latest_models(c: &Connection, max_msg_rowid: i64) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let sql = "SELECT session_id, \
+               COALESCE(NULLIF(json_extract(data, '$.modelID'), ''), NULLIF(json_extract(data, '$.model.modelID'), '')), \
+               MAX(rowid) \
+               FROM message \
+               WHERE rowid <= ?1 AND json_valid(data) \
+                 AND COALESCE(NULLIF(json_extract(data, '$.modelID'), ''), NULLIF(json_extract(data, '$.model.modelID'), '')) IS NOT NULL \
+               GROUP BY session_id";
+    let Ok(mut st) = c.prepare(sql) else { return out };
+    let Ok(rows) = st.query_map([max_msg_rowid], |r| Ok((text(r, 0), text(r, 1)))) else { return out };
+    for (sid, model) in rows.flatten() {
+        if let (Some(sid), Some(model)) = (sid, model)
+            && !sid.is_empty()
+            && !model.trim().is_empty()
+        {
+            out.insert(sid, model);
+        }
+    }
+    out
+}
+
 struct Emitter<'a> {
     harness: &'a str,
     batch: &'a mut Batch,
@@ -132,13 +163,11 @@ impl Emitter<'_> {
         self.batch.items.push((sid.to_owned(), Record::Event(e)));
     }
 
-    fn part(&mut self, p: &PartRow) {
+    fn part(&mut self, p: &PartRow, emit_meta: bool) {
         let role = str_of(&p.msg, "role").unwrap_or("");
         let done = msg_done(&p.msg);
-        let model = string_of(&p.msg, "modelID");
-        if role == "assistant"
-            && let Some(m) = &model
-        {
+        let model = msg_model(&p.msg);
+        if emit_meta && let Some(m) = &model {
             self.batch
                 .items
                 .push((p.sid.clone(), Record::Meta(MetaPatch { model: Some(m.clone()), ..Default::default() })));
@@ -350,10 +379,14 @@ impl OpenCode {
                 sessions.push(row);
             }
         }
+        let mut models = latest_models(c, st.msg_rowid);
         let hot_after = now_ms() - HOT_MS;
         let mut em =
             Emitter { harness: self.info.id, batch: &mut batch, open_parts: Vec::new(), open_msgs: Vec::new() };
-        for (id, patch, updated) in sessions {
+        for (id, mut patch, updated) in sessions {
+            if let Some(m) = models.remove(&id) {
+                patch.model = Some(m);
+            }
             em.batch.items.push((id.clone(), Record::Meta(patch)));
             if updated < hot_after {
                 continue;
@@ -365,7 +398,7 @@ impl OpenCode {
             )?;
             rows.reverse();
             for p in &rows {
-                em.part(p);
+                em.part(p, true);
             }
         }
         st.open_parts = em.open_parts;
@@ -384,36 +417,53 @@ impl OpenCode {
         }
         let mut em =
             Emitter { harness: self.info.id, batch: &mut batch, open_parts: Vec::new(), open_msgs: Vec::new() };
-        // Parts that were still streaming, re-read by primary key (upserts).
+        // Parts that were still streaming, re-read by primary key (upserts): do not re-emit
+        // model metadata from older open parts so a completed earlier tool call cannot overwrite
+        // a newer turn's model.
         for id in &prev.open_parts {
             for p in parts(c, "WHERE p.id = ?1 AND p.rowid <= ?2", &[id, &prev.part_rowid])? {
-                em.part(&p);
+                em.part(&p, false);
             }
         }
         for p in parts(c, "WHERE p.rowid > ?1 AND p.rowid <= ?2 ORDER BY p.rowid", &[&prev.part_rowid, &st.part_rowid])?
         {
-            em.part(&p);
+            em.part(&p, true);
         }
         // Messages that were open, plus new message rows that have no parts yet.
         let mut q = c.prepare(
             "SELECT m.id, m.session_id, m.data, (SELECT max(rowid) FROM part WHERE message_id = m.id) FROM message m WHERE m.id = ?1",
         )?;
-        let mut check: Vec<String> = prev.open_msgs.clone();
+        let mut new_msgs: Vec<String> = Vec::new();
         {
-            let mut n = c.prepare("SELECT id FROM message WHERE rowid > ?1 AND rowid <= ?2")?;
+            let mut n = c.prepare("SELECT id FROM message WHERE rowid > ?1 AND rowid <= ?2 ORDER BY rowid")?;
             for id in n.query_map([prev.msg_rowid, st.msg_rowid], |r| r.get::<_, String>(0))?.flatten() {
-                if !check.contains(&id) {
-                    check.push(id);
-                }
+                new_msgs.push(id);
+            }
+        }
+        let mut check: Vec<String> = prev.open_msgs.clone();
+        for id in &new_msgs {
+            if !check.contains(id) {
+                check.push(id.clone());
             }
         }
         for id in check {
-            if em.open_msgs.contains(&id) {
-                continue;
-            }
+            let is_new = new_msgs.contains(&id);
             let row = q.query_row([&id], |r| Ok((text(r, 1).unwrap_or_default(), text(r, 2), int(r, 3))));
             let Ok((sid, Some(data), last)) = row else { continue };
             let Ok(m) = serde_json::from_str::<Value>(&data) else { continue };
+            // New messages with no parts yet (e.g. a fresh user prompt with a switched model or
+            // a freshly created assistant row) still announce the session's active model.
+            if is_new
+                && last.is_none_or(|r| r <= prev.part_rowid)
+                && let Some(model) = msg_model(&m)
+            {
+                em.batch
+                    .items
+                    .push((sid.clone(), Record::Meta(MetaPatch { model: Some(model), ..Default::default() })));
+            }
+            if em.open_msgs.contains(&id) {
+                continue;
+            }
             let pos = last.map_or(0, |r| r * 4 + 3);
             // A message whose last part arrived in this batch already emitted its end.
             if last.is_some_and(|r| r > prev.part_rowid) && msg_done(&m) {
@@ -472,7 +522,7 @@ impl Adapter for OpenCode {
         let mut em =
             Emitter { harness: self.info.id, batch: &mut batch, open_parts: Vec::new(), open_msgs: Vec::new() };
         for p in &rows {
-            em.part(p);
+            em.part(p, false);
         }
         Ok(batch
             .items
@@ -765,5 +815,54 @@ mod tests {
         assert!(is_kilo("node /usr/local/bin/kilo"));
         assert!(is_kilo("bun /Users/user/.bun/bin/kilocode"));
         assert!(!is_kilo("vim /tmp/kilo"));
+    }
+
+    #[test]
+    fn cold_sessions_get_latest_model_and_open_parts_do_not_revert_switch() {
+        let d = db();
+        let cold_ts = now_ms() - HOT_MS - 86_400_000;
+        let hot_ts = now_ms();
+        // Cold session (> 7 days old) switched from m1 to m2.
+        d.session("cold", None, cold_ts);
+        d.msg(
+            "cm1",
+            "cold",
+            json!({"role":"assistant","modelID":"m-old","time":{"created":cold_ts,"completed":cold_ts+1}}),
+        );
+        d.msg(
+            "cm2",
+            "cold",
+            json!({"role":"assistant","modelID":"m-new","time":{"created":cold_ts+2,"completed":cold_ts+3}}),
+        );
+        d.part("cp1", "cm2", "cold", json!({"type":"text","text":"done"}));
+
+        // Hot session with an open tool part on m-old, followed by a newer user prompt on m-switch.
+        d.session("hot", None, hot_ts);
+        d.msg("hm1", "hot", json!({"role":"assistant","modelID":"m-old","time":{"created":hot_ts}}));
+        d.part(
+            "hp1",
+            "hm1",
+            "hot",
+            json!({"type":"tool","callID":"c1","tool":"bash","state":{"status":"running","input":{}}}),
+        );
+
+        let out1 = d.ad.read(&d.path, None).unwrap();
+        let g1 = group(out1.batch);
+        assert_eq!(g1["cold"].meta.model.as_deref(), Some("m-new"), "cold session > 7d still resolves latest model");
+        assert_eq!(g1["hot"].meta.model.as_deref(), Some("m-old"));
+
+        // Switch model on a new partless user message while hp1 updates to completed.
+        d.msg(
+            "hm2",
+            "hot",
+            json!({"role":"user","model":{"providerID":"p","modelID":"m-switch"},"time":{"created":hot_ts+10}}),
+        );
+        d.update_part(
+            "hp1",
+            json!({"type":"tool","callID":"c1","tool":"bash","state":{"status":"completed","input":{},"output":"ok"}}),
+        );
+        let out2 = d.ad.read(&d.path, Some(&out1.cursor)).unwrap();
+        let g2 = group(out2.batch);
+        assert_eq!(g2["hot"].meta.model.as_deref(), Some("m-switch"));
     }
 }

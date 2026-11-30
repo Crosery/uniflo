@@ -166,7 +166,7 @@ impl LineDecoder for ClaudeFamily {
             "agent-name" => title(cx, 2, str_of(v, "agentName").or_else(|| str_of(v, "name"))),
             "custom-title" => title(cx, 3, str_of(v, "customTitle")),
             "runtime-config" => {
-                if let Some(m) = string_of(v, "model") {
+                if let Some(m) = string_of(v, "model").filter(|m| m != "<synthetic>") {
                     cx.meta().model = Some(m);
                 }
             }

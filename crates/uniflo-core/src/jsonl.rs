@@ -67,6 +67,13 @@ pub trait LineDecoder: Send + Sync + 'static {
         true
     }
 
+    /// State carried from the head window into the tail window when a summary scan skips the
+    /// middle of a large file. Keep only session-wide context such as the current model; never
+    /// carry open message fragments or tool-call queues across a skipped gap.
+    fn carry_across_gap(_head: &Self::State) -> Self::State {
+        Self::State::default()
+    }
+
     /// The file is one JSON document rewritten in place instead of appended lines.
     fn whole_file(&self, _path: &Path) -> bool {
         false
@@ -126,6 +133,14 @@ impl<S> Cx<'_, S> {
 
     pub fn meta(&mut self) -> &mut MetaPatch {
         &mut self.sink.meta
+    }
+
+    /// Emit a metadata patch at the current point in the record stream (useful for whole-file
+    /// decoders where multiple model switches occur inside one [`LineDecoder::decode`] call).
+    pub fn emit_meta(&mut self, patch: MetaPatch) {
+        if !patch.is_empty() {
+            self.sink.records.push(Record::Meta(patch));
+        }
     }
 
     pub fn unknown(&mut self, what: impl Into<String>) {
@@ -243,7 +258,7 @@ impl<D: LineDecoder> JsonlAdapter<D> {
             return Ok((head_end, state, head.len() as u64));
         }
         let (tail_base, tail) = read_window_back(&mut f, head_end, size, TAIL_BYTES)?;
-        let mut tstate = D::State::default();
+        let mut tstate = D::carry_across_gap(&state);
         let used = self.decode_lines(&tail, tail_base, At { src, key }, &mut tstate, sink, true);
         Ok((tail_base + used, tstate, (head.len() + tail.len()) as u64))
     }

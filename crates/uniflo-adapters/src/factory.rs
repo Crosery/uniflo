@@ -4,12 +4,12 @@
 //! only supplies the model). Messages use Anthropic-style content blocks; there is no stop
 //! reason, so a text-only assistant reply ends the turn.
 
-use crate::common::under_any;
+use crate::common::{Sidecar, WithSidecars, under_any};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uniflo_core::util::{home, json_arg, str_of, string_of, text_of, ts};
-use uniflo_core::{Adapter, Cx, HarnessInfo, JsonlAdapter, LineDecoder, SourceId};
+use uniflo_core::{Adapter, Cx, HarnessInfo, LineDecoder, MetaPatch, Record, SourceId};
 use uniflo_schema::Body;
 
 pub struct Factory {
@@ -17,7 +17,15 @@ pub struct Factory {
 }
 
 pub fn adapters() -> Vec<Arc<dyn Adapter>> {
-    vec![Arc::new(JsonlAdapter::new(Factory { roots: vec![home().join(".factory/sessions")] }))]
+    vec![Arc::new(WithSidecars::new(Factory { roots: vec![home().join(".factory/sessions")] }))]
+}
+
+fn read_settings_model(src: &Path) -> Option<String> {
+    let settings = src.with_extension("settings.json");
+    std::fs::read(settings)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|s| string_of(&s, "model"))
 }
 
 impl LineDecoder for Factory {
@@ -45,6 +53,10 @@ impl LineDecoder for Factory {
         Some(SourceId { id: p.file_stem()?.to_str()?.to_owned(), parent: None })
     }
 
+    fn carry_across_gap(head: &Self::State) -> Self::State {
+        head.clone()
+    }
+
     fn decode(&self, v: &Value, cx: &mut Cx<'_, String>) {
         let ty = str_of(v, "type").unwrap_or("");
         let t = v.get("timestamp").and_then(ts).unwrap_or(0);
@@ -60,12 +72,7 @@ impl LineDecoder for Factory {
                 if let Some(title) = string_of(v, "sessionTitle") {
                     cx.meta().title = Some((2, title));
                 }
-                let settings = cx.src.with_extension("settings.json");
-                if let Some(model) = std::fs::read(settings)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                    .and_then(|s| string_of(&s, "model"))
-                {
+                if let Some(model) = read_settings_model(cx.src) {
                     *cx.state = model.clone();
                     cx.meta().model = Some(model);
                 }
@@ -77,6 +84,27 @@ impl LineDecoder for Factory {
             }
             _ => cx.unknown(format!("type={ty}")),
         }
+    }
+}
+
+impl Sidecar for Factory {
+    fn transcript_of(&self, path: &Path) -> Option<PathBuf> {
+        let name = path.file_name()?.to_str()?;
+        let stem = name.strip_suffix(".settings.json")?;
+        let t = path.with_file_name(format!("{stem}.jsonl"));
+        (self.is_source(&t) && t.is_file()).then_some(t)
+    }
+
+    fn sidecars(&self, src: &Path) -> Vec<PathBuf> {
+        vec![src.with_extension("settings.json")]
+    }
+
+    fn sidecar(&self, src: &Path, state: &mut String) -> Vec<Record> {
+        let Some(model) = read_settings_model(src) else {
+            return Vec::new();
+        };
+        *state = model.clone();
+        vec![Record::Meta(MetaPatch { model: Some(model), ..Default::default() })]
     }
 }
 
@@ -157,8 +185,8 @@ mod tests {
     use serde_json::json;
     use uniflo_schema::Status;
 
-    fn fa(fx: &Fixture) -> JsonlAdapter<Factory> {
-        JsonlAdapter::new(Factory { roots: vec![fx.root().join("sessions")] })
+    fn fa(fx: &Fixture) -> WithSidecars<Factory> {
+        WithSidecars::new(Factory { roots: vec![fx.root().join("sessions")] })
     }
 
     fn l(v: Value) -> String {
@@ -232,10 +260,25 @@ mod tests {
         let main = fx.write("sessions/-w/abc.jsonl", "");
         let settings = fx.write("sessions/-w/abc.settings.json", "{}");
         let other = fx.write("elsewhere/abc.jsonl", "");
-        assert!(uniflo_core::Adapter::source_for(&a, &main).is_some());
-        assert!(uniflo_core::Adapter::source_for(&a, &settings).is_none());
+        assert_eq!(uniflo_core::Adapter::source_for(&a, &main), Some(main.clone()));
+        assert_eq!(uniflo_core::Adapter::source_for(&a, &settings), Some(main.clone()));
         assert!(uniflo_core::Adapter::source_for(&a, &other).is_none());
         assert_eq!(uniflo_core::Adapter::discover(&a), vec![main.clone()]);
-        assert_eq!(a.decoder.identify(&main), Some(SourceId { id: "abc".into(), parent: None }));
+        assert_eq!(a.inner.decoder.identify(&main), Some(SourceId { id: "abc".into(), parent: None }));
+    }
+
+    #[test]
+    fn settings_sidecar_model_switch_updates_on_follow() {
+        let fx = Fixture::new();
+        let a = fa(&fx);
+        fx.write("sessions/-w/u-2.settings.json", &json!({"model":"m-initial"}).to_string());
+        let p = fx.write("sessions/-w/u-2.jsonl", &(start() + &msg("m1", "user", json!("hi"))));
+        let out1 = uniflo_core::Adapter::read(&a, &p, None).unwrap();
+        assert_eq!(crate::common::testkit::group(out1.batch)["u-2"].meta.model.as_deref(), Some("m-initial"));
+
+        fx.write("sessions/-w/u-2.settings.json", &json!({"model":"m-switched-longer"}).to_string());
+        assert!(uniflo_core::Adapter::changed(&a, &p, &out1.cursor));
+        let out2 = uniflo_core::Adapter::read(&a, &p, Some(&out1.cursor)).unwrap();
+        assert_eq!(crate::common::testkit::group(out2.batch)["u-2"].meta.model.as_deref(), Some("m-switched-longer"));
     }
 }
