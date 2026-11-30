@@ -874,9 +874,9 @@ mod tests {
         let out2 = uniflo_core::Adapter::read(&a, &p, Some(&out1.cursor)).unwrap();
         assert_eq!(group(out2.batch)[P].meta.model.as_deref(), Some("grok-4.2"));
 
-        // When summary.json actually updates to grok-5, follow emits grok-5.
-        fx.write(&format!("{dir}/summary.json"), &json!({"current_model_id":"grok-5"}).to_string());
+        // When summary.json actually updates to grok-5-pro, follow emits grok-5-pro.
+        fx.write(&format!("{dir}/summary.json"), &json!({"current_model_id":"grok-5-pro"}).to_string());
         let out3 = uniflo_core::Adapter::read(&a, &p, Some(&out2.cursor)).unwrap();
-        assert_eq!(group(out3.batch)[P].meta.model.as_deref(), Some("grok-5"));
+        assert_eq!(group(out3.batch)[P].meta.model.as_deref(), Some("grok-5-pro"));
     }
 }
