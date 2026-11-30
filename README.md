@@ -8,7 +8,7 @@
 
 [开发者站](https://crosery.github.io/uniflo/) · [快速开始](#快速开始) · [网页控制台](docs/console.md) · [网关 API](docs/api.md) · [Rust SDK](docs/sdk.md) · [Agent 接入](docs/agents.md) · [llms.txt](https://crosery.github.io/uniflo/llms.txt)
 
-[0.2.14 发布说明](docs/releases/v0.2.14.md)：彻底修复 `/demo` 多标签页 HTTP/1.1 连接池耗尽导致的加载卡死（默认切 WebSocket + 多标签页共享单条消息流 + 启动自检让路首屏 + `AbortController` 秒切顶栏），并将跨 Agent 消息改版为紧凑双行摘要卡 + 侧栏全文阅读抽屉。
+[0.2.15 发布说明](docs/releases/v0.2.15.md)：系统性修复全量 harness 的模型识别缺失与会话中途切换模型后接口/控制台不更新的问题（覆盖 `uniflo-core` 大文件头尾摘要断层对账与实时观察、16 个适配器模块 / 21 个 harness 的模型提取与防回写、以及 `/demo` 轨迹视图模型变化自动刷新）。
 
 ![会话视图](docs/assets/demo.png)
 
