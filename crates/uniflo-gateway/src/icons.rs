@@ -70,9 +70,10 @@ mod tests {
         assert!(s.contains("<path d=") || s.contains("<path clip-rule="), "{s}");
         assert!(!s.contains("<symbol"));
         assert_eq!(path("codex").as_deref(), Some("/v1/harnesses/codex/icon.svg"));
-        for id in ["pi", "omp", "workbuddy", "factory", "reasonix", "dsh", "zcode", "craft"] {
+        for id in ["pi", "omp", "workbuddy", "factory", "reasonix", "dsh", "zcode", "craft", "deveco"] {
             assert!(svg(id).is_some_and(|s| s.contains("<path")), "{id}");
         }
+        assert_eq!(path("deveco").as_deref(), Some("/v1/harnesses/deveco/icon.svg"));
         assert_eq!(path("prime"), None, "no brand icon: clients draw a letter block");
         assert_eq!(svg("../index"), None);
     }
