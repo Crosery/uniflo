@@ -93,12 +93,12 @@
 - **检测**：PATH 里有它的可执行文件，或它的配置目录存在，就算已安装；都没有就跳过，也不建目录。
 - MCP 条目里写的是当前 `uniflo` 可执行文件的绝对路径（`canonicalize` 后），换了安装位置用 `--reload` 刷新。
 
-### MCP 与 Skill 接入（覆盖全部 33 个 harness）
+### MCP 与 Skill 接入（覆盖全部 34 个 harness）
 
-`uniflo setup` 识别 Uniflo 支持的全部 **33 个 harness**：
+`uniflo setup` 识别 Uniflo 支持的全部 **34 个 harness**：
 
 - **官方 CLI 注册（6 个）**：`claude`、`codex`（无 CLI 时用 `toml_edit` 改 `~/.codex/config.toml`）、`gemini`、`factory`（别名 `droid`）、`codebuddy`、`qoder`（别名 `qodercli`）。
-- **原子 JSON 编辑（15 个）**：`antigravity`（`~/.gemini/config/mcp_config.json`）、`cursor`、`omp`、`opencode`、`pi`（`~/.pi/agent/mcp.json`）、`workbuddy`（`~/.workbuddy/mcp.json`）、`commandcode`（`~/.commandcode/mcp.json`）、`kilo`（`~/.config/kilo/kilo.jsonc`）、`mimocode`（`~/.config/mimocode/mimocode.jsonc`）、`zcode`（`~/.zcode/cli/config.json` 的 `mcp.servers`）、`prime`（`~/.prime/agent/settings.json`）、`kimi`、`kiro`、`copilot`、`qwen`。
+- **原子 JSON 编辑（16 个）**：`antigravity`（`~/.gemini/config/mcp_config.json`）、`cursor`、`omp`、`opencode`、`pi`（`~/.pi/agent/mcp.json`）、`workbuddy`（`~/.workbuddy/mcp.json`）、`commandcode`（`~/.commandcode/mcp.json`）、`kilo`（`~/.config/kilo/kilo.jsonc`）、`mimocode`（`~/.config/mimocode/mimocode.jsonc`）、`zcode`（`~/.zcode/cli/config.json` 的 `mcp.servers`）、`deveco`（`~/.config/deveco/deveco.jsonc`）、`prime`（`~/.prime/agent/settings.json`）、`kimi`、`kiro`、`copilot`、`qwen`。
 - **Skill / CLI 接入（12 个）**：`reasonix`、`devin`、`hermes`、`minimax`、`grok`、`dsh`、`crosery`、`openclaw`、`craft`、`cline`、`roo`、`kodu`（选择 MCP 模式时也会自动安装 Skill，使所有 harness 均可用）。
 
 编辑规则：

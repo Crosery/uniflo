@@ -720,3 +720,28 @@ fn relative_links() {
         PathBuf::from("../../../.agents/skills/uniflo")
     );
 }
+
+#[test]
+fn deveco_setup_writes_jsonc_mcp_and_skill_and_uninstalls_cleanly() {
+    let h = Home::new();
+    h.write(
+        ".config/deveco/deveco.jsonc",
+        r#"{"mcp":{"other":{"type":"local","command":["echo","keep"],"enabled":true}}}"#,
+    );
+
+    h.setup(args(|a| (a.both, a.yes, a.agents) = (true, true, vec!["deveco".into()])), false, "");
+
+    let cfg = h.json(".config/deveco/deveco.jsonc");
+    assert_eq!(cfg["mcp"]["uniflo"]["type"], "local");
+    assert_eq!(cfg["mcp"]["uniflo"]["enabled"], true);
+    assert_eq!(cfg["mcp"]["uniflo"]["command"][1], "mcp");
+    assert!(cfg["mcp"].get("other").is_some());
+    assert!(h.path(".config/deveco/skills/uniflo").exists());
+    assert!(h.state().harnesses.contains_key("deveco"));
+
+    h.setup(args(|a| (a.uninstall, a.yes) = (true, true)), false, "");
+    let cfg_after = h.json(".config/deveco/deveco.jsonc");
+    assert!(cfg_after["mcp"].get("uniflo").is_none());
+    assert!(cfg_after["mcp"].get("other").is_some());
+    assert!(!h.path(".config/deveco/skills/uniflo").exists());
+}

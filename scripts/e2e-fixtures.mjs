@@ -16,7 +16,7 @@ export const HARNESSES = [
   ["claude", "Claude Code"], ["qoder", "Qoder"], ["qwen", "Qwen Work"], ["codex", "Codex"], ["pi", "Pi"],
   ["omp", "oh-my-pi"], ["crosery", "Crosery Agent"], ["commandcode", "Command Code"], ["prime", "Prime Agent"],
   ["cline", "Cline"], ["roo", "Roo Code"], ["kodu", "Kodu"], ["gemini", "Gemini CLI"], ["antigravity", "Antigravity"],
-  ["opencode", "OpenCode"], ["kilo", "Kilo Code"], ["zcode", "ZCode"], ["mimocode", "MiMo Code"],
+  ["opencode", "OpenCode"], ["kilo", "Kilo Code"], ["zcode", "ZCode"], ["mimocode", "MiMo Code"], ["deveco", "DevEco Code"],
   ["workbuddy", "WorkBuddy"], ["minimax", "MiniMax Code"], ["hermes", "Hermes"], ["factory", "Factory Droid"],
   ["reasonix", "Reasonix"], ["cursor", "Cursor Agent"], ["dsh", "DeepSeek Harness"], ["grok", "Grok CLI"],
   ["kiro", "Kiro CLI"], ["kimi", "Kimi Code"], ["codebuddy", "CodeBuddy"], ["copilot", "GitHub Copilot CLI"],
@@ -133,7 +133,7 @@ export function writeAllHarnesses(home, ts) {
   }
 
   // OpenCode family: one SQLite db with session/message/part (JSON `data`, epoch-ms times)
-  for (const [id, rel] of [["opencode", ".local/share/opencode/opencode.db"], ["kilo", ".local/share/kilo/kilo.db"], ["zcode", ".zcode/cli/db/db.sqlite"], ["mimocode", ".local/share/mimocode/mimocode.db"]]) {
+  for (const [id, rel] of [["opencode", ".local/share/opencode/opencode.db"], ["kilo", ".local/share/kilo/kilo.db"], ["zcode", ".zcode/cli/db/db.sqlite"], ["mimocode", ".local/share/mimocode/mimocode.db"], ["deveco", ".local/share/deveco/deveco.db"]]) {
     const key = `ses_fx_${id}`;
     db(rel, `CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, slug TEXT, directory TEXT, title TEXT, version TEXT, time_created INTEGER, time_updated INTEGER);
       CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);

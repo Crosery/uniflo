@@ -323,6 +323,16 @@ pub const SPECS: &[Spec] = &[
         watchdog: None,
     },
     Spec {
+        id: "deveco",
+        name: "DevEco Code",
+        bins: &["deveco"],
+        dirs: &[".config/deveco", ".local/share/deveco"],
+        mcp: Mcp::File { file: ".config/deveco/deveco.jsonc", key: &["mcp"], shape: Shape::OpenCode },
+        skill: Skill::Link(".config/deveco/skills"),
+        hooks: None,
+        watchdog: None,
+    },
+    Spec {
         id: "prime",
         name: "Prime Agent",
         bins: &["prime"],
@@ -627,7 +637,7 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), SPECS.len());
-        assert_eq!(SPECS.len(), 33, "setup SPECS covers all 33 adapters");
+        assert_eq!(SPECS.len(), 34, "setup SPECS covers all 34 adapters");
         for s in SPECS {
             if let Mcp::Cli { add, .. } = s.mcp {
                 assert!(add.contains(&"uniflo") && add.contains(&"{bin}") && add.last() == Some(&"mcp"), "{}", s.id);

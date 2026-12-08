@@ -11,7 +11,7 @@ rust-version.workspace = true
 [features]
 default = [
     "claude", "codex", "pi", "prime", "cline", "gemini", "antigravity",
-    "opencode", "kilo", "workbuddy", "hermes", "minimax", "factory", "reasonix", "cursor", "dsh",
+    "opencode", "kilo", "deveco", "workbuddy", "hermes", "minimax", "factory", "reasonix", "cursor", "dsh",
     "grok", "kiro", "kimi", "codebuddy", "copilot", "devin", "craft", "openclaw"
 ]
 claude = []
@@ -23,6 +23,7 @@ gemini = []
 antigravity = ["dep:rusqlite"]
 opencode = ["dep:rusqlite"]
 kilo = ["opencode"]
+deveco = ["opencode"]
 workbuddy = []
 hermes = ["dep:rusqlite"]
 minimax = ["dep:rusqlite"]

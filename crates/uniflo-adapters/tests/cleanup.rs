@@ -25,7 +25,7 @@ const SUPPORTED: &[&str] = &[
 ];
 
 const UNSUPPORTED: &[&str] = &[
-    "opencode", "kilo", "zcode", "mimocode", "minimax", "hermes", "cline", "roo", "kodu", "copilot", "devin",
+    "opencode", "kilo", "zcode", "mimocode", "deveco", "minimax", "hermes", "cline", "roo", "kodu", "copilot", "devin",
     "openclaw", "craft",
 ];
 

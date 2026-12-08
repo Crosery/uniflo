@@ -153,7 +153,7 @@ pub fn home_dashboard(version: &str, url: &str, health: Option<&serde_json::Valu
                     "Token usage & API-equivalent cost",
                 ),
                 ("uniflo pricing [sync]", "查看或立即同步模型价格目录", "Price catalog status / sync now"),
-                ("uniflo harnesses", "本机 33 个 harness 适配覆盖与会话计数", "All 33 harnesses and session counts"),
+                ("uniflo harnesses", "本机 34 个 harness 适配覆盖与会话计数", "All 34 harnesses and session counts"),
                 (
                     "uniflo clean",
                     "归档旧会话并安全移入系统回收站（先计划后确认）",
@@ -168,7 +168,7 @@ pub fn home_dashboard(version: &str, url: &str, health: Option<&serde_json::Valu
             &[
                 (
                     "uniflo setup",
-                    "一键接入全部 33 个 harness（MCP / Skill / 原生 Hook）",
+                    "一键接入全部 34 个 harness（MCP / Skill / 原生 Hook）",
                     "Connect harnesses (MCP / Skill / native hooks)",
                 ),
                 (

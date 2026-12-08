@@ -26,6 +26,7 @@
 | `kilo` | Kilo Code | `~/.local/share/kilo/kilo.db`（Windows: `%LOCALAPPDATA%\kilo\kilo.db`） | 同 OpenCode | 同 OpenCode | `ps` + cwd 查询（Win: PowerShell） | `kilo --session <id>`（需 cwd） |
 | `zcode` | ZCode | `~/.zcode/cli/db/db.sqlite` | 同 OpenCode | 同 OpenCode | `ps` + cwd 查询（Win: PowerShell） | — |
 | `mimocode` | MiMo Code | `~/.local/share/mimocode/mimocode.db`（Windows: `%LOCALAPPDATA%\mimocode\mimocode.db`） | 同 OpenCode | 同 OpenCode | `ps` + cwd 查询（Win: PowerShell） | — |
+| `deveco` | DevEco Code | 独立 CLI：`~/.local/share/deveco/deveco*.db`（含 `$XDG_DATA_HOME/deveco`、`DEVECO_DB`、Windows `%LOCALAPPDATA%\deveco`）；DevEco Studio 内置插件：macOS `~/Library/Caches/Huawei/DevEcoStudio*/deveco-code/v1/data/deveco*.db`，Windows `%LOCALAPPDATA%\Huawei\DevEcoStudio*\deveco-code\v1\data\deveco*.db`（常见 `deveco.db` / `deveco-stable.db`） | 同 OpenCode（另忽略 `snip`、`debug-state` 标记 part） | 同 OpenCode | `ps` + cwd 查询（仅独立 CLI 进程，跳过 IDE 共享 `deveco acp` 与 `__hdc-shim`） | `deveco --session <id>`（独立 CLI 会话） |
 | `workbuddy` | WorkBuddy | `~/.workbuddy/projects/<slug>/<id>.jsonl` | JSONL | 助手消息完成 | `~/.workbuddy/sessions/<pid>.json` | — |
 | `minimax` | MiniMax Code | `~/.minimax/v2/sqlite/runtime-state.sqlite` | SQLite（WAL，助手行原地重写） | `turn_ingress` completed/failed/aborted | `turn_ingress` accepted + `ps`/`lsof`（Win: PowerShell） | — |
 | `hermes` | Hermes | `~/.hermes/state.db` | SQLite | 终止型 `finish_reason` | — | `hermes --resume <id>` |
@@ -42,7 +43,7 @@
 | `craft` | Craft Agents | `~/.craft-agent/workspaces/<工作区>/sessions/<会话>/session.jsonl`，id 为 `<工作区>/<会话>`；不读工作区 `config.json`（含 token） | JSONL，首行 SessionHeader；整文件重写（临时文件 → 删除 → 改名），每次整源重读 | 末条助手文本之后没有工具行 | — | — |
 | `devin` | Devin CLI | `cli/sessions.db`，数据根依次 `$XDG_DATA_HOME/devin`、`~/.local/share/devin`、`~/Library/Application Support/devin`、`%APPDATA%\devin`，取第一个有库的 | SQLite（消息树，展示 `main_chain_id` 主链；`hidden = 1` 不列出） | 无工具调用的助手消息 | — | `devin --resume <id>`（需 cwd） |
 
-- **未经真机验证**：`kiro`、`copilot`、`openclaw`、`codebuddy`、`craft`、`devin` 本机没有数据；`kimi` 本机只有不含对话的空壳会话（不列出），对话映射同样未经真机验证；`cursor` 的 IDE 元数据补全与旧版 IDE 会话本机无可匹配数据（transcript id 与 IDE composer 不重合，库里没有消息行）。这些映射只由合成夹具测试覆盖。
+- **未经真机验证**：`deveco`、`kiro`、`copilot`、`openclaw`、`codebuddy`、`craft`、`devin` 本机没有数据；`kimi` 本机只有不含对话的空壳会话（不列出），对话映射同样未经真机验证；`cursor` 的 IDE 元数据补全与旧版 IDE 会话本机无可匹配数据（transcript id 与 IDE composer 不重合，库里没有消息行）。这些映射只由合成夹具测试覆盖。
 - 环境变量覆盖（`KIMI_CODE_HOME`、`COPILOT_HOME`、`OPENCLAW_STATE_DIR`、`CODEBUDDY_CONFIG_DIR`、`XDG_DATA_HOME` / `APPDATA`）只在该目录确有会话数据时采用，否则回落默认位置。
 - 恢复命令列只记录各 harness 的命令行写法，Uniflo 不执行；"需 cwd" 表示要在会话的工作目录下执行。
 - `craft` 的 id 含 `/`，请求 `/v1/sessions/{key}` 时 key 必须百分号编码（CLI 与网页演示已编码）。Craft 的 Claude 引擎同时在 `~/.claude/projects` 写自己的 transcript（索引为 `claude`），同一对话会在两个 harness 各出现一次；用量只记在 `claude`。
@@ -60,7 +61,7 @@
 | cline / roo / kodu | `api_req_started` | 原样（Cline 已把缓存从 `tokensIn` 拆出） | 记录里的 `model` | `cost` |
 | gemini | 消息 `tokens` | `input = input + tool − cached`；`output = output + thoughts`；`reasoning = thoughts` | 消息 `model` | — |
 | antigravity | `transcript.jsonl` 的 `PLANNER_RESPONSE` / `CHECKPOINT` token 字段 + `conversations/<id>.db` 的 `steps.metadata`（`ModelUsageStats`） | `input = input_tokens`（本就不含缓存），`cache_read = cache_read_tokens`，`cache_write = cache_write_tokens`，`output = output_tokens`（已含思考），`reasoning = thinking_output_tokens` | 步骤 `model`；旧版无该字段时按 `steps.metadata` 的模型枚举 / `model_info` 映射 | — |
-| opencode / kilo / zcode / mimocode | `step-finish` part 的 `tokens` | `total = i+o+r+c` 的版本 output 不含思考 → 加回；`total = i+o+c` 的版本已含 → 原样；无 `total` 时同 Pi 的启发式 | 消息 `modelID` | part 的 `cost` |
+| opencode / kilo / zcode / mimocode / deveco | `step-finish` part 的 `tokens` | `total = i+o+r+c` 的版本 output 不含思考 → 加回；`total = i+o+c` 的版本已含 → 原样；无 `total` 时同 Pi 的启发式 | 消息 `modelID` | part 的 `cost` |
 | workbuddy | 助手消息与工具调用记录的 `providerData.usage`（OpenAI completions 形） | `input = inputTokens − Σ inputTokensDetails[].cached_tokens`，后者记为 `cache_read`；`reasoning = Σ outputTokensDetails[].reasoning_tokens` | `providerData.model` | —（`credit` 不是美元） |
 | minimax | 助手行 `usage` | 原样（`input_tokens` 不含缓存） | `context_usage_telemetry.model` | — |
 | dsh | `assistant/message` 的 `usage` | 原样 | 无；由引擎用 `request/context` 元数据里的模型补 | — |
@@ -98,7 +99,7 @@
 | `grok` | 是 | 会话目录 `<会话 uuid>/`（`updates.jsonl` 与 `summary.json`、`usage.json`、`events.jsonl`、`subagents/`）；子会话是各自独立的目录 |
 | `kiro` | 是 | `src` + 同名 `<uuid>.json` |
 | `kimi` | 是 | 会话目录 `session_<uuid>/`（`state.json` 与各 agent 的 `wire.jsonl`）；共享的会话索引不动 |
-| `opencode` / `kilo` / `zcode` / `mimocode` / `minimax` / `hermes` / `copilot` / `devin` | 否 | SQLite，多会话共用一个库 |
+| `opencode` / `kilo` / `zcode` / `mimocode` / `deveco` / `minimax` / `hermes` / `copilot` / `devin` | 否 | SQLite，多会话共用一个库 |
 | `openclaw` | 否 | 新版是多会话共用的库；旧版 JSONL 与之合并显示，不单独移走 |
 | `craft` | 否 | Craft 整份重写会话文件并自行管理会话目录，不单独移走 |
 | `cline` / `roo` / `kodu` | 否 | 任务目录由 VS Code 扩展管理（扩展另有任务历史），不单独移走 |

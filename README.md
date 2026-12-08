@@ -4,7 +4,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/uniflo.svg)](https://crates.io/crates/uniflo) [![docs](https://img.shields.io/badge/docs-crosery.github.io%2Funiflo-9aa4ff.svg)](https://crosery.github.io/uniflo/) [![license](https://img.shields.io/badge/license-MIT-3fcf8e.svg)](LICENSE)
 
-本机常驻的守护进程：持续读取 Claude Code、Codex、Gemini CLI、OpenCode、omp 等 33 个 AI coding agent 的会话，实时归一成一套格式，经本地网关（REST / SSE / NDJSON / WebSocket）推给你的应用、网页和 agent。默认只读，只监听本机。
+本机常驻的守护进程：持续读取 Claude Code、Codex、Gemini CLI、OpenCode、omp 等 34 个 AI coding agent 的会话，实时归一成一套格式，经本地网关（REST / SSE / NDJSON / WebSocket）推给你的应用、网页和 agent。默认只读，只监听本机。
 
 [开发者站](https://crosery.github.io/uniflo/) · [快速开始](#快速开始) · [网页控制台](docs/console.md) · [网关 API](docs/api.md) · [Rust SDK](docs/sdk.md) · [Agent 接入](docs/agents.md) · [llms.txt](https://crosery.github.io/uniflo/llms.txt)
 
@@ -179,7 +179,7 @@ uniflo daemon --no-price-sync             # 完全不联网，只用内置快照
 
 ## 已支持的 harness
 
-Claude Code、Qoder、Qwen Work、Codex、Pi、oh-my-pi、Crosery Agent、Command Code、Prime Agent、Cline、Roo Code、Kodu、Gemini CLI、Antigravity、OpenCode、Kilo Code、ZCode、MiMo Code、WorkBuddy、MiniMax Code、Hermes、Factory Droid、Reasonix、Cursor Agent、DeepSeek Harness、Grok CLI、Kiro CLI、Kimi Code、GitHub Copilot CLI、OpenClaw、CodeBuddy、Craft Agents、Devin CLI —— 共 33 个，存储位置与回合信号见 [`docs/adapters.md`](docs/adapters.md)。
+Claude Code、Qoder、Qwen Work、Codex、Pi、oh-my-pi、Crosery Agent、Command Code、Prime Agent、Cline、Roo Code、Kodu、Gemini CLI、Antigravity、OpenCode、Kilo Code、ZCode、MiMo Code、DevEco Code、WorkBuddy、MiniMax Code、Hermes、Factory Droid、Reasonix、Cursor Agent、DeepSeek Harness、Grok CLI、Kiro CLI、Kimi Code、GitHub Copilot CLI、OpenClaw、CodeBuddy、Craft Agents、Devin CLI —— 共 34 个，存储位置与回合信号见 [`docs/adapters.md`](docs/adapters.md)。
 
 ## 项目结构
 
