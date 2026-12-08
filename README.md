@@ -8,7 +8,7 @@
 
 [开发者站](https://crosery.github.io/uniflo/) · [快速开始](#快速开始) · [网页控制台](docs/console.md) · [网关 API](docs/api.md) · [Rust SDK](docs/sdk.md) · [Agent 接入](docs/agents.md) · [llms.txt](https://crosery.github.io/uniflo/llms.txt)
 
-[0.2.15 发布说明](docs/releases/v0.2.15.md)：系统性修复全量 harness 的模型识别缺失与会话中途切换模型后接口/控制台不更新的问题（覆盖 `uniflo-core` 大文件头尾摘要断层对账与实时观察、16 个适配器模块 / 21 个 harness 的模型提取与防回写、以及 `/demo` 轨迹视图模型变化自动刷新）。
+[0.2.16 发布说明](docs/releases/v0.2.16.md)：新增 **DevEco Code (`deveco`)** 适配器（支持 34 个 harness，同时发现 DevEco Studio 内置插件多版本数据库与独立 CLI 数据库、WAL 增量跟随、`snip`/`debug-state` 兼容与单色几何 SVG 品牌图标）。
 
 ![会话视图](docs/assets/demo.png)
 
