@@ -284,18 +284,11 @@ pub fn load_state(dir: &Path) -> SyncState {
 
 /// Write `bytes` to `path` through a temp file in the same directory + rename.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = path.with_file_name(format!(".{name}.tmp.{}", std::process::id()));
-    {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)
+    use std::io::Write;
+    crate::util::replace_file(path, |file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    })
 }
 
 fn read_source(url: &str, parse: fn(&Value) -> Vec<CatalogEntry>) -> Result<Vec<CatalogEntry>, String> {

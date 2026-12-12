@@ -2,9 +2,10 @@
 
 use crate::adapter::Cursor;
 use crate::status::StatusTracker;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use uniflo_schema::Session;
 
@@ -49,11 +50,6 @@ pub fn load(path: &Path, tag: &str) -> HashMap<PathBuf, CachedSource> {
 
 /// Atomic write (temp file + rename).
 pub fn save(path: &Path, file: &CacheFile) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_vec(file)?)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    let bytes = serde_json::to_vec(file)?;
+    crate::util::replace_file(path, |out| out.write_all(&bytes)).with_context(|| format!("save {}", path.display()))
 }

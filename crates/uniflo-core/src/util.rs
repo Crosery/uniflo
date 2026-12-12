@@ -4,6 +4,46 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Stage one complete replacement next to its destination. A timer and a manual
+/// save can overlap even within one process. Never truncate another writer's file.
+pub(crate) fn replace_file(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::fs::{self, File};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let (tmp, mut file) = loop {
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".uniflo.{}.{seq}.tmp", std::process::id()));
+        if tmp == path {
+            continue;
+        }
+        match File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = write(&mut file);
+    drop(file);
+    // On Windows, overlapping replacement calls can transiently deny a fresh
+    // open of the destination. Keep serialization, writing and sync outside
+    // the critical section. Readers never acquire this lock.
+    #[cfg(windows)]
+    let _publish = {
+        static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        PUBLISH.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    result.and_then(|()| fs::rename(&tmp, path)).inspect_err(|_| {
+        let _ = fs::remove_file(tmp);
+    })
+}
+
 pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
@@ -211,6 +251,23 @@ pub fn silent_cmd(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
+}
+
+#[cfg(test)]
+#[test]
+fn failed_outer_write_preserves_the_inner_commit() {
+    use std::io::{Error, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("cache");
+    let result = replace_file(&dest, |outer| {
+        outer.write_all(b"unfinished")?;
+        replace_file(&dest, |inner| inner.write_all(b"committed"))?;
+        outer.write_all(b"partial")?;
+        Err(Error::other("injected write failure"))
+    });
+    assert_eq!(result.unwrap_err().to_string(), "injected write failure");
+    assert_eq!(std::fs::read(dest).unwrap(), b"committed");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 #[cfg(test)]
