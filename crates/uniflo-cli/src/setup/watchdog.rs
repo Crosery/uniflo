@@ -48,156 +48,98 @@ pub fn render(kind: WatchdogKind, harness: &str) -> String {
     }
 }
 
-fn render_pi_ext(harness: &str) -> String {
-    let wd_kind = format!("{harness}_ext");
-    format!(
-        r#"{MARKER_PREFIX} pi_ext harness={harness} (do not edit; removed by uniflo setup --uninstall)
-import http from "node:http";
-import path from "node:path";
-
-const HARNESS = {harness:?};
-const WATCHDOG_KIND = {wd_kind:?};
-const BASE_URL = (process.env.UNIFLO_URL || "http://127.0.0.1:7311").replace(/\/+$/, "");
+// Keep the two installable files standalone, with a single source for their wire protocol.
+// Only the host entry points, working directory and delivery APIs differ.
+const TRANSPORT: &str = r#"const BASE_URL = (process.env.UNIFLO_URL || "http://127.0.0.1:7311").replace(/\/+$/, "");
 const TOKEN = process.env.UNIFLO_TOKEN || "";
 
-function authHeaders(extra = {{}}) {{
-  const h = {{ ...extra }};
-  if (TOKEN) h["Authorization"] = `Bearer ${{TOKEN}}`;
+function authHeaders(extra = {}) {
+  const h = { ...extra };
+  if (TOKEN) h["Authorization"] = `Bearer ${TOKEN}`;
   return h;
-}}
+}
 
-function formatIncoming(msg) {{
+function formatIncoming(msg) {
   if (msg.from === "web-demo") return String(msg.text || "");
   const body = String(msg.text || "").replace(/\r\n/g, "\n");
-  return `[Uniflo 跨会话消息 id=${{msg.id}} from=${{msg.from}}] ${{body}} （请直接简洁回复正文，Uniflo 会自动转回给对方）`;
-}}
+  return `[Uniflo 跨会话消息 id=${msg.id} from=${msg.from}] ${body} （请直接简洁回复正文，Uniflo 会自动转回给对方）`;
+}"#;
 
-function sessionIdFromCtx(ctx) {{
-  const sm = ctx?.sessionManager;
-  const direct = typeof sm?.getSessionId === "function" ? sm.getSessionId() : "";
-  if (typeof direct === "string" && direct.trim()) return direct.trim();
-  const file = typeof sm?.getSessionFile === "function" ? sm.getSessionFile() : "";
-  if (typeof file === "string" && file.trim()) {{
-    const stem = path.basename(file, path.extname(file));
-    const idx = stem.indexOf("_");
-    if (idx > 0 && idx + 1 < stem.length) return stem.slice(idx + 1);
-    if (stem) return stem;
-  }}
-  return "";
-}}
-
-function httpRequestJson(method, reqPath, body) {{
-  return new Promise((resolve) => {{
+const REQUEST_JSON: &str = r#"function httpRequestJson(method, reqPath, body) {
+  return new Promise((resolve) => {
     let url;
-    try {{
+    try {
       url = new URL(reqPath, BASE_URL);
-    }} catch {{
+    } catch {
       resolve(null);
       return;
-    }}
+    }
     const payload = body === undefined ? null : Buffer.from(JSON.stringify(body), "utf8");
     const headers = authHeaders(
       payload
-        ? {{ "Content-Type": "application/json", "Content-Length": String(payload.length), "X-Uniflo-Write": "1" }}
-        : {{}},
+        ? { "Content-Type": "application/json", "Content-Length": String(payload.length), "X-Uniflo-Write": "1" }
+        : {},
     );
     const req = http.request(
-      {{
+      {
         hostname: url.hostname,
         port: url.port || 80,
         path: url.pathname + url.search,
         method,
         headers,
         timeout: 2000,
-      }},
-      (res) => {{
+      },
+      (res) => {
         const chunks = [];
         res.on("data", (c) => chunks.push(c));
-        res.on("end", () => {{
-          if (res.statusCode !== 200) {{
+        res.on("end", () => {
+          if (res.statusCode !== 200) {
             resolve(null);
             return;
-          }}
-          try {{
+          }
+          try {
             resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-          }} catch {{
+          } catch {
             resolve(null);
-          }}
-        }});
-      }},
+          }
+        });
+      },
     );
     req.on("socket", (sock) => sock.unref?.());
     req.on("error", () => resolve(null));
-    req.on("timeout", () => {{
+    req.on("timeout", () => {
       req.destroy();
       resolve(null);
-    }});
+    });
     if (payload) req.write(payload);
     req.end();
-  }});
-}}
+  });
+}"#;
 
-export default function (pi) {{
-  let activeKey = "";
-  let activeCtx = null;
-  let activeReq = null;
-  let reconnectTimer = null;
-  let stopped = false;
-  const seenIds = new Set();
-
-  function remember(id) {{
+const STREAM_STATE: &str = r#"  function remember(id) {
     if (!id || seenIds.has(id)) return false;
     if (seenIds.size > 512) seenIds.clear();
     seenIds.add(id);
     return true;
-  }}
+  }
 
-  function closeStream() {{
-    if (reconnectTimer) {{
+  function closeStream() {
+    if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
-    }}
-    if (activeReq) {{
+    }
+    if (activeReq) {
       const r = activeReq;
       activeReq = null;
-      try {{
+      try {
         r.destroy();
-      }} catch {{}}
-    }}
-  }}
+      } catch {}
+    }
+  }"#;
 
-  async function deliver(msg) {{
-    if (!msg || !msg.id || !msg.text) return;
-    if (activeKey && msg.from === activeKey) return;
-    if (!remember(msg.id)) return;
-
-    void httpRequestJson("POST", "/v1/messages/ack", {{ ids: [msg.id], state: "delivered" }});
-    const text = formatIncoming(msg);
-    try {{
-      activeCtx?.ui?.notify?.(`Uniflo 收到来自 ${{msg.from}} 的消息`, "info");
-    }} catch {{}}
-    try {{
-      const busy = typeof activeCtx?.isIdle === "function" ? !activeCtx.isIdle() : false;
-      if (typeof pi.sendUserMessage === "function") {{
-        if (busy) {{
-          await pi.sendUserMessage(text, {{ deliverAs: "followUp" }});
-        }} else {{
-          try {{
-            await pi.sendUserMessage(text);
-          }} catch {{
-            await pi.sendUserMessage(text, {{ deliverAs: "followUp" }});
-          }}
-        }}
-      }} else if (typeof pi.sendMessage === "function") {{
-        await pi.sendMessage(
-          {{ customType: "uniflo-message", content: text, display: true, details: {{ id: msg.id, from: msg.from }} }},
-          busy ? {{ triggerTurn: true, deliverAs: "followUp" }} : {{ triggerTurn: true }},
-        );
-      }}
-    }} catch {{}}
-  }}
-
-  async function drainUndelivered(key) {{
+fn stream(cwd: &str) -> String {
+    format!(
+        r#"  async function drainUndelivered(key) {{
     const inbox = await httpRequestJson(
       "GET",
       `/v1/messages?to=${{encodeURIComponent(key)}}&undelivered=true&limit=20`,
@@ -223,7 +165,7 @@ export default function (pi) {{
     if (stopped || !key) return;
     let url;
     try {{
-      const cwd = typeof activeCtx?.cwd === "string" && activeCtx.cwd ? activeCtx.cwd : process.cwd();
+      const cwd = {cwd};
       const cwdParam = cwd ? `&cwd=${{encodeURIComponent(cwd)}}` : "";
       url = new URL(
         `/v1/messages/stream?to=${{encodeURIComponent(key)}}&watchdog=${{encodeURIComponent(WATCHDOG_KIND)}}${{cwdParam}}`,
@@ -301,7 +243,80 @@ export default function (pi) {{
       if (!superseded) scheduleReconnect(key);
     }});
     req.end();
+  }}"#
+    )
+}
+
+fn render_pi_ext(harness: &str) -> String {
+    let wd_kind = format!("{harness}_ext");
+    let subscribe = stream(r#"typeof activeCtx?.cwd === "string" && activeCtx.cwd ? activeCtx.cwd : process.cwd()"#);
+    format!(
+        r#"{MARKER_PREFIX} pi_ext harness={harness} (do not edit; removed by uniflo setup --uninstall)
+import http from "node:http";
+import path from "node:path";
+
+const HARNESS = {harness:?};
+const WATCHDOG_KIND = {wd_kind:?};
+{TRANSPORT}
+
+function sessionIdFromCtx(ctx) {{
+  const sm = ctx?.sessionManager;
+  const direct = typeof sm?.getSessionId === "function" ? sm.getSessionId() : "";
+  if (typeof direct === "string" && direct.trim()) return direct.trim();
+  const file = typeof sm?.getSessionFile === "function" ? sm.getSessionFile() : "";
+  if (typeof file === "string" && file.trim()) {{
+    const stem = path.basename(file, path.extname(file));
+    const idx = stem.indexOf("_");
+    if (idx > 0 && idx + 1 < stem.length) return stem.slice(idx + 1);
+    if (stem) return stem;
   }}
+  return "";
+}}
+
+{REQUEST_JSON}
+
+export default function (pi) {{
+  let activeKey = "";
+  let activeCtx = null;
+  let activeReq = null;
+  let reconnectTimer = null;
+  let stopped = false;
+  const seenIds = new Set();
+
+{STREAM_STATE}
+
+  async function deliver(msg) {{
+    if (!msg || !msg.id || !msg.text) return;
+    if (activeKey && msg.from === activeKey) return;
+    if (!remember(msg.id)) return;
+
+    void httpRequestJson("POST", "/v1/messages/ack", {{ ids: [msg.id], state: "delivered" }});
+    const text = formatIncoming(msg);
+    try {{
+      activeCtx?.ui?.notify?.(`Uniflo 收到来自 ${{msg.from}} 的消息`, "info");
+    }} catch {{}}
+    try {{
+      const busy = typeof activeCtx?.isIdle === "function" ? !activeCtx.isIdle() : false;
+      if (typeof pi.sendUserMessage === "function") {{
+        if (busy) {{
+          await pi.sendUserMessage(text, {{ deliverAs: "followUp" }});
+        }} else {{
+          try {{
+            await pi.sendUserMessage(text);
+          }} catch {{
+            await pi.sendUserMessage(text, {{ deliverAs: "followUp" }});
+          }}
+        }}
+      }} else if (typeof pi.sendMessage === "function") {{
+        await pi.sendMessage(
+          {{ customType: "uniflo-message", content: text, display: true, details: {{ id: msg.id, from: msg.from }} }},
+          busy ? {{ triggerTurn: true, deliverAs: "followUp" }} : {{ triggerTurn: true }},
+        );
+      }}
+    }} catch {{}}
+  }}
+
+{subscribe}
 
   function bind(ctx) {{
     if (stopped) return;
@@ -330,77 +345,16 @@ export default function (pi) {{
 
 fn render_opencode_plugin(harness: &str) -> String {
     let wd_kind = format!("{harness}_plugin");
+    let subscribe = stream(r#"typeof directory === "string" && directory ? directory : process.cwd()"#);
     format!(
         r#"{MARKER_PREFIX} opencode_plugin harness={harness} (do not edit; removed by uniflo setup --uninstall)
 import http from "node:http";
 
 const HARNESS = {harness:?};
 const WATCHDOG_KIND = {wd_kind:?};
-const BASE_URL = (process.env.UNIFLO_URL || "http://127.0.0.1:7311").replace(/\/+$/, "");
-const TOKEN = process.env.UNIFLO_TOKEN || "";
+{TRANSPORT}
 
-function authHeaders(extra = {{}}) {{
-  const h = {{ ...extra }};
-  if (TOKEN) h["Authorization"] = `Bearer ${{TOKEN}}`;
-  return h;
-}}
-
-function formatIncoming(msg) {{
-  if (msg.from === "web-demo") return String(msg.text || "");
-  const body = String(msg.text || "").replace(/\r\n/g, "\n");
-  return `[Uniflo 跨会话消息 id=${{msg.id}} from=${{msg.from}}] ${{body}} （请直接简洁回复正文，Uniflo 会自动转回给对方）`;
-}}
-
-function httpRequestJson(method, reqPath, body) {{
-  return new Promise((resolve) => {{
-    let url;
-    try {{
-      url = new URL(reqPath, BASE_URL);
-    }} catch {{
-      resolve(null);
-      return;
-    }}
-    const payload = body === undefined ? null : Buffer.from(JSON.stringify(body), "utf8");
-    const headers = authHeaders(
-      payload
-        ? {{ "Content-Type": "application/json", "Content-Length": String(payload.length), "X-Uniflo-Write": "1" }}
-        : {{}},
-    );
-    const req = http.request(
-      {{
-        hostname: url.hostname,
-        port: url.port || 80,
-        path: url.pathname + url.search,
-        method,
-        headers,
-        timeout: 2000,
-      }},
-      (res) => {{
-        const chunks = [];
-        res.on("data", (c) => chunks.push(c));
-        res.on("end", () => {{
-          if (res.statusCode !== 200) {{
-            resolve(null);
-            return;
-          }}
-          try {{
-            resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-          }} catch {{
-            resolve(null);
-          }}
-        }});
-      }},
-    );
-    req.on("socket", (sock) => sock.unref?.());
-    req.on("error", () => resolve(null));
-    req.on("timeout", () => {{
-      req.destroy();
-      resolve(null);
-    }});
-    if (payload) req.write(payload);
-    req.end();
-  }});
-}}
+{REQUEST_JSON}
 
 function isHeadlessCommand() {{
   const args = process.argv.slice(2);
@@ -432,26 +386,7 @@ export const UnifloWatchdogPlugin = async ({{ client, directory }}) => {{
   let reconnectTimer = null;
   let stopped = false;
 
-  function remember(id) {{
-    if (!id || seenIds.has(id)) return false;
-    if (seenIds.size > 512) seenIds.clear();
-    seenIds.add(id);
-    return true;
-  }}
-
-  function closeStream() {{
-    if (reconnectTimer) {{
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }}
-    if (activeReq) {{
-      const r = activeReq;
-      activeReq = null;
-      try {{
-        r.destroy();
-      }} catch {{}}
-    }}
-  }}
+{STREAM_STATE}
 
   async function sendPromptToSession(sessionID, text) {{
     const parts = [{{ type: "text", text }}];
@@ -492,111 +427,7 @@ export const UnifloWatchdogPlugin = async ({{ client, directory }}) => {{
     }} catch {{}}
   }}
 
-  async function drainUndelivered(key) {{
-    const inbox = await httpRequestJson(
-      "GET",
-      `/v1/messages?to=${{encodeURIComponent(key)}}&undelivered=true&limit=20`,
-    );
-    if (!Array.isArray(inbox?.messages)) return;
-    for (const m of inbox.messages) {{
-      await deliver(m);
-    }}
-  }}
-
-  function scheduleReconnect(key) {{
-    if (stopped || key !== activeKey) return;
-    if (reconnectTimer) clearTimeout(reconnectTimer);
-    reconnectTimer = setTimeout(() => {{
-      reconnectTimer = null;
-      if (!stopped && key === activeKey) connect(key);
-    }}, 2500);
-    reconnectTimer.unref?.();
-  }}
-
-  function connect(key) {{
-    closeStream();
-    if (stopped || !key) return;
-    let url;
-    try {{
-      const cwd = typeof directory === "string" && directory ? directory : process.cwd();
-      const cwdParam = cwd ? `&cwd=${{encodeURIComponent(cwd)}}` : "";
-      url = new URL(
-        `/v1/messages/stream?to=${{encodeURIComponent(key)}}&watchdog=${{encodeURIComponent(WATCHDOG_KIND)}}${{cwdParam}}`,
-        BASE_URL,
-      );
-    }} catch {{
-      return;
-    }}
-    let superseded = false;
-    const req = http.request(
-      {{
-        hostname: url.hostname,
-        port: url.port || 80,
-        path: url.pathname + url.search,
-        method: "GET",
-        headers: authHeaders({{ Accept: "text/event-stream", Connection: "close" }}),
-      }},
-      (res) => {{
-        if (res.statusCode !== 200) {{
-          res.resume();
-          scheduleReconnect(key);
-          return;
-        }}
-        res.setEncoding("utf8");
-        let buf = "";
-        let curEvent = "";
-        res.on("data", (chunk) => {{
-          buf += chunk;
-          let nl;
-          while ((nl = buf.indexOf("\n")) !== -1) {{
-            const line = buf.slice(0, nl).replace(/\r$/, "");
-            buf = buf.slice(nl + 1);
-            if (!line) {{
-              curEvent = "";
-              continue;
-            }}
-            if (line.startsWith("event:")) {{
-              curEvent = line.slice(6).trim();
-              if (curEvent === "superseded") {{
-                superseded = true;
-                req.destroy();
-                return;
-              }}
-            }} else if (line.startsWith("data:")) {{
-              if (curEvent === "ready") {{
-                void drainUndelivered(key);
-                continue;
-              }}
-              if (curEvent === "superseded") {{
-                superseded = true;
-                req.destroy();
-                return;
-              }}
-              try {{
-                const msg = JSON.parse(line.slice(5).trim());
-                if (msg && msg.id && msg.text) void deliver(msg);
-              }} catch {{}}
-            }}
-          }}
-        }});
-        res.on("end", () => {{
-          if (activeReq === req) activeReq = null;
-          if (!superseded) scheduleReconnect(key);
-        }});
-        res.on("error", () => {{
-          if (activeReq === req) activeReq = null;
-          if (!superseded) scheduleReconnect(key);
-        }});
-      }},
-    );
-    activeReq = req;
-    req.on("socket", (sock) => sock.unref?.());
-    req.on("error", () => {{
-      if (activeReq === req) activeReq = null;
-      if (!superseded) scheduleReconnect(key);
-    }});
-    req.end();
-  }}
+{subscribe}
 
   function bindSession(sessionID) {{
     if (stopped || typeof sessionID !== "string" || !sessionID.trim()) return;
@@ -665,5 +496,22 @@ mod tests {
         assert_eq!(file_set(Some("// user custom file\n"), &pi_src), Outcome::Occupied);
         assert_eq!(file_remove(Some("// user custom file\n")), Outcome::Occupied);
         assert!(matches!(file_remove(Some(&pi_src)), Outcome::Write { text, .. } if text.is_empty()));
+    }
+}
+
+// Changing generated bytes rewrites managed installations. Pin all six pre-refactor outputs.
+#[cfg(test)]
+#[test]
+fn unchanged_managed_files() {
+    use WatchdogKind::*;
+    for (kind, name, expected) in [
+        (PiExt, "pi", 0xf7e2dd88ae127c2e),
+        (PiExt, "prime", 0x273950ebb25c81a2),
+        (PiExt, "omp", 0xa65ecc44b2acb6eb),
+        (OpenCodePlugin, "opencode", 0xdcdb92957e725366),
+        (OpenCodePlugin, "kilo", 0x655a8eeb00d4f2e2),
+        (OpenCodePlugin, "mimocode", 0xa19b566b34f8d44c),
+    ] {
+        assert_eq!(uniflo_core::usage::id_hash(&render(kind, name)), expected, "{name}");
     }
 }
