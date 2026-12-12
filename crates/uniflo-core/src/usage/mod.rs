@@ -133,6 +133,21 @@ pub struct LedgerTotals {
     pub unpriced: u64,
 }
 
+impl std::ops::AddAssign for LedgerTotals {
+    fn add_assign(&mut self, rhs: Self) {
+        self.steps += rhs.steps;
+        self.prompts += rhs.prompts;
+        self.input += rhs.input;
+        self.output += rhs.output;
+        self.cache_read += rhs.cache_read;
+        self.cache_write += rhs.cache_write;
+        self.reasoning += rhs.reasoning;
+        self.cost += rhs.cost;
+        self.priced += rhs.priced;
+        self.unpriced += rhs.unpriced;
+    }
+}
+
 impl LedgerTotals {
     fn add_step(&mut self, s: &Step) {
         self.steps += 1;
