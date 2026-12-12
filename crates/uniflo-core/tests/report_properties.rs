@@ -515,3 +515,32 @@ fn replacing_and_removing_sources_preserves_every_remaining_ledger_and_snapshot(
     }
     assert_eq!((index.progress().done, index.progress().total), (64, 96));
 }
+
+#[test]
+fn automatic_directory_root_and_exact_model_aliases_across_sources() {
+    let p = Pricing::new(None).current();
+    let sessions = [session(0, "alpha", Some("/a/src".into())), session(1, "alpha", Some("/a/lib".into()))];
+    let mut index = UsageIndex::default();
+    let mut names = Names::default();
+    for (i, key) in [0, 1, 0].into_iter().enumerate() {
+        let s = &sessions[key];
+        let mut ledger = Ledger::priced(1);
+        let charge = Charge { tokens: [3, 0, 0, 0, 0], usd: Some(1.0) };
+        ledger.apply(&step(s, format!("id{i}"), BASE, Some("GPT-5"), charge, charge.usd), &mut names, &p);
+        let mut source = SourceLedger::queued(i, "alpha".into());
+        source.ledgers.insert(s.key.clone(), ledger);
+        index.put_source(format!("source{i}").into(), source);
+    }
+    let models = index.models(sessions.iter().map(|s| s.key.as_str()), &p);
+    assert_eq!(models.len(), 1);
+    assert_eq!((models[0].model.as_str(), models[0].sessions, models[0].steps), ("GPT-5", 2, 3));
+    let refs = [&sessions[0], &sessions[1]];
+    let q = Query { group_by: GroupBy::Dir, sort: Sort::Key, ..Default::default() };
+    let dirs = report(&index, &refs, &q, &p, BASE);
+    assert_eq!(dirs.under.as_deref(), Some("/a"));
+    assert_eq!(dirs.rows.iter().map(|r| (r.key.as_str(), r.steps)).collect::<Vec<_>>(), [("/a/lib", 1), ("/a/src", 2)]);
+    let q = Query { group_by: GroupBy::Model, model: Some("gpt-5".into()), ..Default::default() };
+    let r = report(&index, &refs, &q, &p, BASE);
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!((r.rows[0].key.as_str(), r.rows[0].steps, r.rows[0].sessions), ("gpt-5", 3, 2));
+}

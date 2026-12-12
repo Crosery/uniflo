@@ -581,3 +581,33 @@ mod tests {
         assert_eq!(expand_home("h:claude in:~/work !cwd:~ ~/x", "/u"), "h:claude in:/u/work !cwd:/u ~/x");
     }
 }
+
+#[cfg(test)]
+#[test]
+fn turn_index_is_built_only_for_prompts_needing_a_model() {
+    use crate::usage::{Names, Prompt};
+    use crate::{Record, pricing::Pricing};
+    use uniflo_schema::{Body, Event, Usage};
+
+    let mut ledger = Ledger::priced(1);
+    let event = Event {
+        id: "one".into(),
+        session: "test:session".into(),
+        ts: 1,
+        pos: None,
+        partial: false,
+        truncated: false,
+        body: Body::Usage(Usage { model: Some("demo".into()), ..Default::default() }),
+    };
+    ledger.apply(&Record::Event(event), &mut Names::default(), &Pricing::new(None).current());
+    assert_eq!(ledger.steps.len(), 1);
+    let by_model = Query { group_by: GroupBy::Model, ..Default::default() };
+    let mut turns = HashMap::new();
+    visit(&ledger, &by_model, &mut turns, |_, _, _| {});
+    assert_eq!(turns.capacity(), 0, "no prompts");
+    ledger.prompts.push(Prompt { id: 1, ts: 1, turn: ledger.steps[0].turn });
+    visit(&ledger, &Query::default(), &mut turns, |_, _, _| {});
+    assert_eq!(turns.capacity(), 0, "model not used");
+    visit(&ledger, &by_model, &mut turns, |_, _, _| {});
+    assert_eq!(turns.len(), 1);
+}
