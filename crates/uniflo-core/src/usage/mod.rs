@@ -19,6 +19,7 @@ pub mod tz;
 use crate::adapter::{Cursor, Record};
 use crate::pricing::Loaded;
 use crate::pricing::catalog::Tokens;
+use indexmap::IndexMap;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -131,6 +132,21 @@ pub struct LedgerTotals {
     pub cost: f64,
     pub priced: u64,
     pub unpriced: u64,
+}
+
+impl std::ops::AddAssign for LedgerTotals {
+    fn add_assign(&mut self, rhs: Self) {
+        self.steps += rhs.steps;
+        self.prompts += rhs.prompts;
+        self.input += rhs.input;
+        self.output += rhs.output;
+        self.cache_read += rhs.cache_read;
+        self.cache_write += rhs.cache_write;
+        self.reasoning += rhs.reasoning;
+        self.cost += rhs.cost;
+        self.priced += rhs.priced;
+        self.unpriced += rhs.unpriced;
+    }
 }
 
 impl LedgerTotals {
@@ -572,9 +588,9 @@ impl SourceLedger {
 /// All ledgers of an engine.
 #[derive(Default)]
 pub struct UsageIndex {
-    sources: HashMap<PathBuf, Arc<SourceLedger>>,
+    sources: IndexMap<PathBuf, Arc<SourceLedger>>,
     /// Session key → the sources holding a ledger for it (one, unless ids collide).
-    owners: HashMap<String, Vec<PathBuf>>,
+    owners: HashMap<String, Vec<usize>>,
     ready_sources: usize,
     pub dirty: bool,
     /// Sources were registered (cache restored, the rest queued): progress is meaningful.
@@ -618,8 +634,9 @@ impl UsageIndex {
     /// Insert or replace a source with its ledgers.
     pub fn put_source(&mut self, path: PathBuf, s: SourceLedger) {
         self.remove_source(&path);
+        let slot = self.sources.len();
         for k in s.ledgers.keys() {
-            self.owners.entry(k.clone()).or_default().push(path.clone());
+            self.owners.entry(k.clone()).or_default().push(slot);
         }
         if s.phase == Phase::Ready {
             self.ready_sources += 1;
@@ -628,16 +645,25 @@ impl UsageIndex {
     }
 
     pub fn remove_source(&mut self, path: &Path) -> Option<SourceLedger> {
-        let arc = self.sources.remove(path)?;
+        let (removed, _, arc) = self.sources.swap_remove_full(path)?;
         if arc.phase == Phase::Ready {
             self.ready_sources -= 1;
         }
         for k in arc.ledgers.keys() {
             if let Some(v) = self.owners.get_mut(k) {
-                v.retain(|p| p != path);
+                v.retain(|&slot| slot != removed);
                 if v.is_empty() {
                     self.owners.remove(k);
                 }
+            }
+        }
+        // swap_remove moves only the last source. Repair those reverse links
+        // after removing the old ones: both files may own the same session.
+        if let Some((_, moved)) = self.sources.get_index(removed) {
+            let last = self.sources.len();
+            for key in moved.ledgers.keys() {
+                let slots = self.owners.get_mut(key).expect("indexed source");
+                *slots.iter_mut().find(|s| **s == last).expect("indexed slot") = removed;
             }
         }
         Some(Arc::unwrap_or_clone(arc))
@@ -646,34 +672,28 @@ impl UsageIndex {
     /// The ledger of `key` from `path`, created (priced with `generation`) when missing.
     /// `None` when the source is unknown.
     pub fn ledger_mut(&mut self, path: &Path, key: &str, generation: u64) -> Option<&mut Ledger> {
-        let s = Arc::make_mut(self.sources.get_mut(path)?);
+        let (slot, _, arc) = self.sources.get_full_mut(path)?;
+        let s = Arc::make_mut(arc);
         if !s.ledgers.contains_key(key) {
-            self.owners.entry(key.to_owned()).or_default().push(path.to_path_buf());
+            self.owners.entry(key.to_owned()).or_default().push(slot);
         }
         Some(s.ledgers.entry(key.to_owned()).or_insert_with(|| Ledger::priced(generation)))
     }
 
-    /// Every ledger of `key`, in source path order.
+    /// Every ledger of `key`, in source path order. Single-source reads do
+    /// not need a path hash or a sort. Slots are private to this locked index.
     pub fn ledgers(&self, key: &str) -> Vec<&Ledger> {
-        let Some(paths) = self.owners.get(key) else { return Vec::new() };
-        if let [only] = paths.as_slice() {
-            return self.sources.get(only).and_then(|s| s.ledgers.get(key)).into_iter().collect();
-        }
-        let mut paths: Vec<&PathBuf> = paths.iter().collect();
-        paths.sort();
-        paths.into_iter().filter_map(|p| self.sources.get(p)?.ledgers.get(key)).collect()
+        let Some(slots) = self.owners.get(key) else { return Vec::new() };
+        let mut ordered = slots.clone();
+        ordered.sort_unstable_by_key(|&i| self.sources.get_index(i).unwrap().0);
+        ordered.into_iter().map(|i| &self.sources[i].ledgers[key]).collect()
     }
 
     /// `key`'s usage as one ledger (borrowed in the usual single-source case, zero allocations).
     pub fn view(&self, key: &str) -> Option<Cow<'_, Ledger>> {
-        let paths = self.owners.get(key)?;
-        if let [only] = paths.as_slice() {
-            return self.sources.get(only)?.ledgers.get(key).map(Cow::Borrowed);
-        }
-        match self.ledgers(key).as_slice() {
-            [] => None,
-            [one] => Some(Cow::Borrowed(*one)),
-            many => Some(Cow::Owned(Ledger::combine(many))),
+        match self.owners.get(key)?.as_slice() {
+            [only] => Some(Cow::Borrowed(&self.sources[*only].ledgers[key])),
+            _ => Some(Cow::Owned(Ledger::combine(&self.ledgers(key)))),
         }
     }
 
@@ -689,12 +709,9 @@ impl UsageIndex {
 
     /// Visit every ledger of `key` without allocating in the common single-source case.
     fn visit_ledgers<'s>(&'s self, key: &str, mut f: impl FnMut(&'s Ledger)) {
-        let Some(paths) = self.owners.get(key) else { return };
-        if let [only] = paths.as_slice() {
-            if let Some(l) = self.sources.get(only).and_then(|s| s.ledgers.get(key)) {
-                f(l);
-            }
-            return;
+        let Some(slots) = self.owners.get(key) else { return };
+        if let [only] = slots.as_slice() {
+            return f(&self.sources[*only].ledgers[key]);
         }
         for l in self.ledgers(key) {
             f(l);

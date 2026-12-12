@@ -2,7 +2,7 @@
 
 > 已支持的 harness、各自的存储与回合信号、是否支持会话清理，跨平台路径映射（macOS、Linux、Windows），以及新增一个 harness 的步骤。
 
-状态：`current` · 更新：2026-11-17
+状态：`current` · 更新：2026-12-12
 
 ## 已支持
 
@@ -48,6 +48,8 @@
 - 恢复命令列只记录各 harness 的命令行写法，Uniflo 不执行；"需 cwd" 表示要在会话的工作目录下执行。
 - `craft` 的 id 含 `/`，请求 `/v1/sessions/{key}` 时 key 必须百分号编码（CLI 与网页演示已编码）。Craft 的 Claude 引擎同时在 `~/.claude/projects` 写自己的 transcript（索引为 `claude`），同一对话会在两个 harness 各出现一次；用量只记在 `claude`。
 
+Pi 系列和 Prime 共用 `pi_message.rs` 解析消息块。`pi.rs` 与 `prime.rs` 分别处理计费、报错与回合结束信号。纯文本回复缺少 `stopReason` 时，前者补 `stop`，后者保留空原因。
+
 ## usage 口径
 
 `usage` 事件统一为：`input` 不含缓存、`output` 含思考、`reasoning ⊂ output`（口径表见 `docs/schema.md#usage-口径`）。各家原始字段的换算（2026-10-09 按本机真实数据核对计数）：
@@ -57,7 +59,7 @@
 | claude / qoder / qwen | `message.usage`（Anthropic 形） | 原样：`input_tokens` 本就不含缓存，`output_tokens` 含思考 | `message.model`；`<synthetic>` 模型的占位用量跳过 | — |
 | codex | `token_usage_record.usage`（权威，id `<response_id>:usage`）；没有时 `token_count.info.last_token_usage` | `input = input_tokens − cached_input_tokens − cache_write_input_tokens`；`output_tokens` 已含 `reasoning_output_tokens` | 最近的 `turn_context.model` | — |
 | pi / omp / crosery / commandcode | 助手消息 `usage` | 原样；`reasoning > output` 的行（output 未含思考）把思考加回 output | `message.model` | `usage.cost.total` |
-| prime | 同 Pi | 同 Pi | `message.model` | `usage.cost.total` |
+| prime | 助手消息 `usage` | 读取 `input`、`output`、`cacheRead`、`cacheWrite`，`reasoning` 记 0 | `message.model` | `usage.cost.total` |
 | cline / roo / kodu | `api_req_started` | 原样（Cline 已把缓存从 `tokensIn` 拆出） | 记录里的 `model` | `cost` |
 | gemini | 消息 `tokens` | `input = input + tool − cached`；`output = output + thoughts`；`reasoning = thoughts` | 消息 `model` | — |
 | antigravity | `transcript.jsonl` 的 `PLANNER_RESPONSE` / `CHECKPOINT` token 字段 + `conversations/<id>.db` 的 `steps.metadata`（`ModelUsageStats`） | `input = input_tokens`（本就不含缓存），`cache_read = cache_read_tokens`，`cache_write = cache_write_tokens`，`output = output_tokens`（已含思考），`reasoning = thinking_output_tokens` | 步骤 `model`；旧版无该字段时按 `steps.metadata` 的模型枚举 / `model_info` 映射 | — |

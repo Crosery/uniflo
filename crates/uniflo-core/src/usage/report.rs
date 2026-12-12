@@ -1,7 +1,7 @@
 //! `GET /v1/usage`: group steps and prompts of a session set by one dimension.
 
 use super::tz::Tz;
-use super::{Ledger, UsageIndex};
+use super::{Ledger, LedgerTotals, Step, UsageIndex};
 use crate::pricing::Loaded;
 use crate::pricing::catalog::base_name;
 use chrono::Datelike;
@@ -105,60 +105,36 @@ pub struct Query {
 pub const OTHER_KEY: &str = "(other)";
 
 #[derive(Default)]
-struct Acc {
-    label: String,
-    sessions: Vec<u32>,
-    steps: u64,
-    prompts: u64,
-    input: u64,
-    output: u64,
-    cache_read: u64,
-    cache_write: u64,
-    reasoning: u64,
-    cost: f64,
-    priced: u64,
-    unpriced: u64,
+struct Acc<'a> {
+    label: Cow<'a, str>,
+    sessions: u64,
+    // Only overlapping dimensions need identities to count distinct sessions in (other).
+    members: Vec<usize>,
+    totals: LedgerTotals,
 }
 
-impl Acc {
-    fn session(&mut self, si: u32) {
-        if self.sessions.last() != Some(&si) {
-            self.sessions.push(si);
+impl Acc<'_> {
+    fn session(&mut self, si: usize) {
+        if self.members.last() != Some(&si) {
+            self.members.push(si);
+            self.sessions += 1;
         }
     }
 
-    fn absorb(&mut self, o: Acc) {
-        let mut s = std::mem::take(&mut self.sessions);
-        s.extend(o.sessions);
-        s.sort_unstable();
-        s.dedup();
-        self.sessions = s;
-        self.steps += o.steps;
-        self.prompts += o.prompts;
-        self.input += o.input;
-        self.output += o.output;
-        self.cache_read += o.cache_read;
-        self.cache_write += o.cache_write;
-        self.reasoning += o.reasoning;
-        self.cost += o.cost;
-        self.priced += o.priced;
-        self.unpriced += o.unpriced;
-    }
-
-    fn row(&self, key: String) -> UsageRow {
+    fn row(self, key: Cow<'_, str>) -> UsageRow {
         UsageRow {
-            key,
-            label: self.label.clone(),
-            sessions: self.sessions.len() as u64,
-            steps: self.steps,
-            prompts: self.prompts,
-            input: self.input,
-            output: self.output,
-            cache_read: self.cache_read,
-            cache_write: self.cache_write,
-            reasoning: self.reasoning,
-            cost_usd: (self.priced > 0).then_some(self.cost),
-            unpriced_steps: self.unpriced,
+            key: key.into_owned(),
+            label: self.label.into_owned(),
+            sessions: self.sessions,
+            steps: self.totals.steps,
+            prompts: self.totals.prompts,
+            input: self.totals.input,
+            output: self.totals.output,
+            cache_read: self.totals.cache_read,
+            cache_write: self.totals.cache_write,
+            reasoning: self.totals.reasoning,
+            cost_usd: (self.totals.priced > 0).then_some(self.totals.cost),
+            unpriced_steps: self.totals.unpriced,
         }
     }
 }
@@ -227,254 +203,171 @@ fn common_root<'a>(cwds: impl Iterator<Item = &'a str>) -> Option<String> {
 
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
+// Visit steps first, then prompts. A prompt uses the first step of its turn even
+// when that step is outside the time window. Store indices, not owned model names.
+fn visit(ledger: &Ledger, q: &Query, turns: &mut HashMap<u32, usize>, mut add: impl FnMut(i64, &str, Option<&Step>)) {
+    let in_window = |ts: i64| q.since.is_none_or(|s| ts >= s) && q.until.is_none_or(|u| ts < u);
+    let need_model = !ledger.prompts.is_empty() && (q.model.is_some() || q.group_by == GroupBy::Model);
+    turns.clear();
+    let mut last = None;
+    for (i, step) in ledger.steps.iter().enumerate() {
+        if need_model && last != Some(step.turn) {
+            turns.entry(step.turn).or_insert(i);
+            last = Some(step.turn);
+        }
+        if in_window(step.ts) {
+            add(step.ts, step.model.as_deref().unwrap_or_default(), Some(step));
+        }
+    }
+    for prompt in &ledger.prompts {
+        if in_window(prompt.ts) {
+            let model = turns.get(&prompt.turn).and_then(|&i| ledger.steps[i].model.as_deref());
+            add(prompt.ts, model.or(ledger.model.as_deref()).unwrap_or_default(), None);
+        }
+    }
+}
+
+impl LedgerTotals {
+    fn record(&mut self, step: Option<&Step>) {
+        if let Some(step) = step {
+            self.add_step(step);
+        } else {
+            self.prompts += 1;
+        }
+    }
+}
+
 /// Aggregate `sessions` (already filtered by the caller's `q`) by `q.group_by`.
 pub fn report(index: &UsageIndex, sessions: &[&Session], q: &Query, p: &Loaded, now: i64) -> UsageReport {
-    let in_window = |ts: i64| q.since.is_none_or(|s| ts >= s) && q.until.is_none_or(|u| ts < u);
     let under = q.under.as_deref().map(trim_dir);
-    let picked: Vec<(&Session, Cow<Ledger>)> = sessions
+    let picked = sessions
         .iter()
+        .copied()
         .filter(|s| under.is_none_or(|u| s.cwd.as_deref().is_some_and(|c| below(c, u).is_some())))
-        .filter_map(|s| index.view(&s.key).map(|l| (*s, l)))
-        .collect();
+        .filter_map(|s| index.view(&s.key).map(|l| (s, l)));
     let dir_base: Option<String> = match (q.group_by, under) {
         (GroupBy::Dir, Some(u)) => Some(u.to_owned()),
-        (GroupBy::Dir, None) => common_root(picked.iter().filter_map(|(s, _)| s.cwd.as_deref())),
+        (GroupBy::Dir, None) => {
+            common_root(sessions.iter().filter(|s| index.owners.contains_key(&s.key)).filter_map(|s| s.cwd.as_deref()))
+        }
         _ => None,
     };
     let depth = q.depth.unwrap_or(1).max(1);
-    let mut model_keys: HashMap<String, (String, String)> = HashMap::new();
-    let mut model_key = |m: Option<&str>| -> (String, String) {
-        let m = m.unwrap_or("");
-        if let Some(k) = model_keys.get(m) {
-            return k.clone();
+    // Callers cache by raw name, so each model is resolved only once.
+    let model_key = |m: &str| {
+        if m.is_empty() {
+            return (String::new(), "(unknown)".to_owned());
         }
-        model_keys
-            .entry(m.to_owned())
-            .or_insert_with(|| {
-                if m.is_empty() {
-                    return (String::new(), "(unknown)".into());
-                }
-                let r = p.resolve(m);
-                match (r.kind, r.entry) {
-                    (MatchKind::Exact, Some(e)) => (e.id.clone(), e.id.clone()),
-                    _ => {
-                        let b = base_name(m).to_owned();
-                        (b.clone(), b)
-                    }
-                }
-            })
-            .clone()
+        let r = p.resolve(m);
+        let key = match (r.kind, r.entry) {
+            (MatchKind::Exact, Some(e)) => e.id.clone(),
+            _ => base_name(m).to_owned(),
+        };
+        (key.clone(), key)
     };
-    let mut model_filter_cache: HashMap<&str, bool> = HashMap::new();
-    let session_key = |s: &Session| -> (String, String) {
-        match q.group_by {
-            GroupBy::Harness => (s.harness.clone(), s.harness.clone()),
-            GroupBy::Cwd => match &s.cwd {
-                Some(c) => (c.clone(), c.clone()),
-                None => (String::new(), "(no cwd)".into()),
-            },
-            GroupBy::Project => match &s.cwd {
-                Some(c) => {
-                    let r = project_of(c);
-                    (r.clone(), r)
-                }
-                None => (String::new(), "(no cwd)".into()),
-            },
-            GroupBy::Dir => match (s.cwd.as_deref(), dir_base.as_deref()) {
-                (Some(c), Some(base)) => match below(c, base) {
-                    Some(parts) => {
-                        let k = join(base, &parts[..parts.len().min(depth)]);
-                        let label =
-                            if parts.is_empty() { ".".to_owned() } else { parts[..parts.len().min(depth)].join("/") };
-                        (k, label)
-                    }
-                    None => (c.to_owned(), c.to_owned()),
-                },
-                _ => (String::new(), "(no cwd)".into()),
-            },
-            _ => {
-                let label = s.title.clone().or_else(|| s.preview.clone()).unwrap_or_else(|| s.key.clone());
-                (s.key.clone(), label)
+    let mut model_filter_cache = HashMap::new();
+    let mut matches = |raw: &str| {
+        q.model.as_ref().is_none_or(|want| {
+            if let Some(&ok) = model_filter_cache.get(raw) {
+                return ok;
             }
-        }
+            let ok = model_key(raw).0 == *want;
+            model_filter_cache.insert(raw.to_owned(), ok);
+            ok
+        })
     };
-
-    let need_turn_model = q.model.is_some() || q.group_by == GroupBy::Model;
-    let mut turn_model: HashMap<u32, Option<&str>> = HashMap::new();
+    let mut turn_model = HashMap::new();
     let mut all_sessions = 0u64;
 
-    let mut list: Vec<(String, Acc)> = if !q.group_by.by_time() && q.group_by != GroupBy::Model {
+    let mut list: Vec<(Cow<str>, Acc)> = if !q.group_by.by_time() && q.group_by != GroupBy::Model {
         // Session-level dimensions: accumulate each session on the stack and touch `rows` ONCE per session.
-        let mut rows: HashMap<String, Acc> = HashMap::new();
-        for (si, (s, l)) in picked.iter().enumerate() {
+        let mut rows: HashMap<Cow<str>, Acc> =
+            HashMap::with_capacity(if q.group_by == GroupBy::Session { sessions.len() } else { 0 });
+        for (s, l) in picked {
             if !l.overlaps(q.since, q.until) {
                 continue;
             }
-            let si = si as u32;
-            let (steps, prompts, input, output, cache_read, cache_write, reasoning, cost, priced, unpriced) =
-                if q.model.is_none() && l.contained_in(q.since, q.until) {
-                    let t = l.totals;
-                    (
-                        t.steps,
-                        t.prompts,
-                        t.input,
-                        t.output,
-                        t.cache_read,
-                        t.cache_write,
-                        t.reasoning,
-                        t.cost,
-                        t.priced,
-                        t.unpriced,
-                    )
-                } else {
-                    let mut steps = 0u64;
-                    let mut prompts = 0u64;
-                    let mut input = 0u64;
-                    let mut output = 0u64;
-                    let mut cache_read = 0u64;
-                    let mut cache_write = 0u64;
-                    let mut reasoning = 0u64;
-                    let mut cost = 0.0f64;
-                    let mut priced = 0u64;
-                    let mut unpriced = 0u64;
-                    if need_turn_model {
-                        turn_model.clear();
+            let totals = if q.model.is_none() && l.contained_in(q.since, q.until) {
+                l.totals
+            } else {
+                let mut totals = LedgerTotals::default();
+                visit(&l, q, &mut turn_model, |_, raw, step| {
+                    if matches(raw) {
+                        totals.record(step);
                     }
-                    for st in &l.steps {
-                        let sm = st.model.as_deref();
-                        if need_turn_model {
-                            turn_model.entry(st.turn).or_insert(sm);
-                        }
-                        if !in_window(st.ts) {
-                            continue;
-                        }
-                        if let Some(want) = &q.model {
-                            let raw = sm.unwrap_or("");
-                            let ok = *model_filter_cache.entry(raw).or_insert_with(|| model_key(sm).0 == *want);
-                            if !ok {
-                                continue;
-                            }
-                        }
-                        steps += 1;
-                        input += st.input;
-                        output += st.output;
-                        cache_read += st.cache_read;
-                        cache_write += st.cache_write;
-                        reasoning += st.reasoning;
-                        match st.cost {
-                            Some(c) => {
-                                cost += c;
-                                priced += 1;
-                            }
-                            None => unpriced += 1,
-                        }
-                    }
-                    for pr in &l.prompts {
-                        if !in_window(pr.ts) {
-                            continue;
-                        }
-                        if let Some(want) = &q.model {
-                            let pm = turn_model.get(&pr.turn).copied().flatten().or(l.model.as_deref());
-                            let raw = pm.unwrap_or("");
-                            let ok = *model_filter_cache.entry(raw).or_insert_with(|| model_key(pm).0 == *want);
-                            if !ok {
-                                continue;
-                            }
-                        }
-                        prompts += 1;
-                    }
-                    (steps, prompts, input, output, cache_read, cache_write, reasoning, cost, priced, unpriced)
-                };
-            if steps > 0 || prompts > 0 {
+                });
+                totals
+            };
+            if totals.steps > 0 || totals.prompts > 0 {
                 all_sessions += 1;
-                let (k, label) = session_key(s);
-                let a = rows.entry(k).or_insert_with(|| Acc { label, ..Default::default() });
-                a.session(si);
-                a.steps += steps;
-                a.prompts += prompts;
-                a.input += input;
-                a.output += output;
-                a.cache_read += cache_read;
-                a.cache_write += cache_write;
-                a.reasoning += reasoning;
-                a.cost += cost;
-                a.priced += priced;
-                a.unpriced += unpriced;
+                let (key, label): (Cow<str>, Cow<str>) = match q.group_by {
+                    GroupBy::Harness => (s.harness.as_str().into(), s.harness.as_str().into()),
+                    GroupBy::Session => {
+                        (s.key.as_str().into(), s.title.as_deref().or(s.preview.as_deref()).unwrap_or(&s.key).into())
+                    }
+                    _ => match s.cwd.as_deref() {
+                        // No common drive (e.g. C: and D:) has no directory base.
+                        Some(_) if q.group_by == GroupBy::Dir && dir_base.is_none() => ("".into(), "(no cwd)".into()),
+                        None => ("".into(), "(no cwd)".into()),
+                        Some(c) if q.group_by == GroupBy::Project => {
+                            let root = project_of(c);
+                            (root.clone().into(), root.into())
+                        }
+                        Some(c) => {
+                            if let Some(base) = dir_base.as_deref()
+                                && let Some(parts) = below(c, base)
+                            {
+                                let parts = &parts[..parts.len().min(depth)];
+                                let label = if parts.is_empty() { ".".into() } else { parts.join("/").into() };
+                                (join(base, parts).into(), label)
+                            } else {
+                                (c.into(), c.into())
+                            }
+                        }
+                    },
+                };
+                let a = rows.entry(key).or_insert_with(|| Acc { label, ..Default::default() });
+                a.sessions += 1;
+                a.totals += totals;
             }
         }
         rows.into_iter().collect()
     } else if q.group_by == GroupBy::Model {
         // Model dimension: map raw model name -> bucket index once, zero String clones per step.
-        let mut buckets: Vec<(String, Acc)> = Vec::new();
-        let mut by_key: HashMap<String, usize> = HashMap::new();
-        let mut raw_to_idx: HashMap<&str, usize> = HashMap::new();
-        for (si, (_, l)) in picked.iter().enumerate() {
+        let mut buckets: Vec<(Cow<str>, Acc)> = Vec::new();
+        let mut by_key = HashMap::new();
+        let mut raw_to_idx = HashMap::new();
+        let mut bucket = |raw: &str, buckets: &mut Vec<(Cow<str>, Acc)>| {
+            if let Some(&idx) = raw_to_idx.get(raw) {
+                return idx;
+            }
+            let (key, label) = model_key(raw);
+            let idx = q.model.as_ref().is_none_or(|want| key == *want).then(|| {
+                *by_key.entry(key.clone()).or_insert_with(|| {
+                    let i = buckets.len();
+                    buckets.push((key.into(), Acc { label: label.into(), ..Default::default() }));
+                    i
+                })
+            });
+            raw_to_idx.insert(raw.to_owned(), idx);
+            idx
+        };
+        for (si, (_, l)) in picked.enumerate() {
             if !l.overlaps(q.since, q.until) {
                 continue;
             }
-            let si = si as u32;
             let mut any = false;
-            turn_model.clear();
-            for st in &l.steps {
-                let sm = st.model.as_deref();
-                turn_model.entry(st.turn).or_insert(sm);
-                if !in_window(st.ts) {
-                    continue;
+            visit(&l, q, &mut turn_model, |_, raw, step| {
+                if let Some(idx) = bucket(raw, &mut buckets) {
+                    any = true;
+                    let a = &mut buckets[idx].1;
+                    a.session(si);
+                    a.totals.record(step);
                 }
-                let raw = sm.unwrap_or("");
-                let idx = *raw_to_idx.entry(raw).or_insert_with(|| {
-                    let (k, label) = model_key(sm);
-                    *by_key.entry(k.clone()).or_insert_with(|| {
-                        let i = buckets.len();
-                        buckets.push((k, Acc { label, ..Default::default() }));
-                        i
-                    })
-                });
-                if q.model.as_ref().is_some_and(|want| buckets[idx].0 != *want) {
-                    continue;
-                }
-                any = true;
-                let a = &mut buckets[idx].1;
-                a.session(si);
-                a.steps += 1;
-                a.input += st.input;
-                a.output += st.output;
-                a.cache_read += st.cache_read;
-                a.cache_write += st.cache_write;
-                a.reasoning += st.reasoning;
-                match st.cost {
-                    Some(c) => {
-                        a.cost += c;
-                        a.priced += 1;
-                    }
-                    None => a.unpriced += 1,
-                }
-            }
-            for pr in &l.prompts {
-                if !in_window(pr.ts) {
-                    continue;
-                }
-                let pm = turn_model.get(&pr.turn).copied().flatten().or(l.model.as_deref());
-                let raw = pm.unwrap_or("");
-                let idx = *raw_to_idx.entry(raw).or_insert_with(|| {
-                    let (k, label) = model_key(pm);
-                    *by_key.entry(k.clone()).or_insert_with(|| {
-                        let i = buckets.len();
-                        buckets.push((k, Acc { label, ..Default::default() }));
-                        i
-                    })
-                });
-                if q.model.as_ref().is_some_and(|want| buckets[idx].0 != *want) {
-                    continue;
-                }
-                any = true;
-                let a = &mut buckets[idx].1;
-                a.session(si);
-                a.prompts += 1;
-            }
+            });
             all_sessions += u64::from(any);
         }
-        buckets.into_iter().filter(|(_, a)| a.steps > 0 || a.prompts > 0).collect()
+        buckets
     } else {
         // Time dimensions (`Day`, `Hour`, `Weekday`, `WeekdayHour`): resolve TZ once and bucket by integer,
         // formatting bucket strings ONCE at the end.
@@ -497,64 +390,19 @@ pub fn report(index: &UsageIndex, sessions: &[&Session], q: &Query, p: &Loaded, 
             }
         };
         let mut by_num: HashMap<i32, Acc> = HashMap::new();
-        for (si, (_, l)) in picked.iter().enumerate() {
+        for (si, (_, l)) in picked.enumerate() {
             if !l.overlaps(q.since, q.until) {
                 continue;
             }
-            let si = si as u32;
             let mut any = false;
-            if need_turn_model {
-                turn_model.clear();
-            }
-            for st in &l.steps {
-                let sm = st.model.as_deref();
-                if need_turn_model {
-                    turn_model.entry(st.turn).or_insert(sm);
+            visit(&l, q, &mut turn_model, |ts, raw, step| {
+                if matches(raw) {
+                    any = true;
+                    let a = by_num.entry(time_bucket(ts)).or_default();
+                    a.session(si);
+                    a.totals.record(step);
                 }
-                if !in_window(st.ts) {
-                    continue;
-                }
-                if let Some(want) = &q.model {
-                    let raw = sm.unwrap_or("");
-                    let ok = *model_filter_cache.entry(raw).or_insert_with(|| model_key(sm).0 == *want);
-                    if !ok {
-                        continue;
-                    }
-                }
-                any = true;
-                let a = by_num.entry(time_bucket(st.ts)).or_default();
-                a.session(si);
-                a.steps += 1;
-                a.input += st.input;
-                a.output += st.output;
-                a.cache_read += st.cache_read;
-                a.cache_write += st.cache_write;
-                a.reasoning += st.reasoning;
-                match st.cost {
-                    Some(c) => {
-                        a.cost += c;
-                        a.priced += 1;
-                    }
-                    None => a.unpriced += 1,
-                }
-            }
-            for pr in &l.prompts {
-                if !in_window(pr.ts) {
-                    continue;
-                }
-                if let Some(want) = &q.model {
-                    let pm = turn_model.get(&pr.turn).copied().flatten().or(l.model.as_deref());
-                    let raw = pm.unwrap_or("");
-                    let ok = *model_filter_cache.entry(raw).or_insert_with(|| model_key(pm).0 == *want);
-                    if !ok {
-                        continue;
-                    }
-                }
-                any = true;
-                let a = by_num.entry(time_bucket(pr.ts)).or_default();
-                a.session(si);
-                a.prompts += 1;
-            }
+            });
             all_sessions += u64::from(any);
         }
         by_num
@@ -582,8 +430,8 @@ pub fn report(index: &UsageIndex, sessions: &[&Session], q: &Query, p: &Loaded, 
                         }
                     }
                 };
-                a.label = label;
-                (k, a)
+                a.label = label.into();
+                (k.into(), a)
             })
             .collect()
     };
@@ -592,31 +440,41 @@ pub fn report(index: &UsageIndex, sessions: &[&Session], q: &Query, p: &Loaded, 
         Sort::Auto => Sort::Cost,
         s => s,
     };
-    let tokens = |a: &Acc| a.input + a.output + a.cache_read + a.cache_write;
+    let tokens = |a: &Acc| a.totals.input + a.totals.output + a.totals.cache_read + a.totals.cache_write;
     list.sort_by(|(ka, a), (kb, b)| {
         let ord = match sort {
             Sort::Key | Sort::Auto => std::cmp::Ordering::Equal,
-            Sort::Cost => b.cost.total_cmp(&a.cost).then(tokens(b).cmp(&tokens(a))),
+            Sort::Cost => b.totals.cost.total_cmp(&a.totals.cost).then(tokens(b).cmp(&tokens(a))),
             Sort::Tokens => tokens(b).cmp(&tokens(a)),
-            Sort::Steps => b.steps.cmp(&a.steps),
-            Sort::Sessions => b.sessions.len().cmp(&a.sessions.len()),
-            Sort::Prompts => b.prompts.cmp(&a.prompts),
+            Sort::Steps => b.totals.steps.cmp(&a.totals.steps),
+            Sort::Sessions => b.sessions.cmp(&a.sessions),
+            Sort::Prompts => b.totals.prompts.cmp(&a.totals.prompts),
         };
         ord.then_with(|| ka.cmp(kb))
     });
     if let Some(n) = q.limit
         && list.len() > n
     {
-        let mut other = Acc::default();
-        let folded = list.split_off(n);
-        let count = folded.len();
-        for (_, a) in folded {
-            other.absorb(a);
+        let count = list.len() - n;
+        let mut other = Acc { label: format!("{count} more").into(), ..Default::default() };
+        // IDs are dense input offsets. Only model/time buckets can overlap.
+        let mut seen = Vec::new();
+        for (_, a) in list.drain(n..) {
+            other.totals += a.totals;
+            if a.members.is_empty() {
+                other.sessions += a.sessions;
+                continue;
+            }
+            seen.resize(sessions.len(), false);
+            for i in a.members {
+                if !std::mem::replace(&mut seen[i], true) {
+                    other.sessions += 1;
+                }
+            }
         }
-        other.label = format!("{count} more");
-        list.push((OTHER_KEY.to_owned(), other));
+        list.push((OTHER_KEY.into(), other));
     }
-    let rows: Vec<UsageRow> = list.iter().map(|(k, a)| a.row(k.clone())).collect();
+    let rows: Vec<UsageRow> = list.into_iter().map(|(k, a)| a.row(k)).collect();
     let mut totals =
         UsageRow { key: "total".into(), label: "total".into(), sessions: all_sessions, ..Default::default() };
     for r in &rows {
@@ -722,4 +580,34 @@ mod tests {
     fn home_expansion_only_touches_cwd_filters() {
         assert_eq!(expand_home("h:claude in:~/work !cwd:~ ~/x", "/u"), "h:claude in:/u/work !cwd:/u ~/x");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn turn_index_is_built_only_for_prompts_needing_a_model() {
+    use crate::usage::{Names, Prompt};
+    use crate::{Record, pricing::Pricing};
+    use uniflo_schema::{Body, Event, Usage};
+
+    let mut ledger = Ledger::priced(1);
+    let event = Event {
+        id: "one".into(),
+        session: "test:session".into(),
+        ts: 1,
+        pos: None,
+        partial: false,
+        truncated: false,
+        body: Body::Usage(Usage { model: Some("demo".into()), ..Default::default() }),
+    };
+    ledger.apply(&Record::Event(event), &mut Names::default(), &Pricing::new(None).current());
+    assert_eq!(ledger.steps.len(), 1);
+    let by_model = Query { group_by: GroupBy::Model, ..Default::default() };
+    let mut turns = HashMap::new();
+    visit(&ledger, &by_model, &mut turns, |_, _, _| {});
+    assert_eq!(turns.capacity(), 0, "no prompts");
+    ledger.prompts.push(Prompt { id: 1, ts: 1, turn: ledger.steps[0].turn });
+    visit(&ledger, &Query::default(), &mut turns, |_, _, _| {});
+    assert_eq!(turns.capacity(), 0, "model not used");
+    visit(&ledger, &by_model, &mut turns, |_, _, _| {});
+    assert_eq!(turns.len(), 1);
 }

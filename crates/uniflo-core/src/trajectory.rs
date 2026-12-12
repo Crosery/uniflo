@@ -11,7 +11,8 @@
 use crate::adapter::Record;
 use crate::pricing::Loaded;
 use crate::usage::{Ledger, Names};
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use uniflo_schema::{
     Body, Event, Session, SessionTrajectory, StepUsage, TrajectoryChild, TrajectoryItem, TrajectoryStep, TrajectoryTurn,
 };
@@ -315,17 +316,37 @@ impl<'p> Builder<'p> {
 
 /// Whether a tool name looks like one that starts a sub-agent.
 fn spawns_agents(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    n == "swarm" || ["agent", "task", "spawn"].iter().any(|k| n.contains(k))
+    name.eq_ignore_ascii_case("swarm")
+        || ["agent", "task", "spawn"]
+            .iter()
+            .any(|part| name.as_bytes().windows(part.len()).any(|w| w.eq_ignore_ascii_case(part.as_bytes())))
 }
 
-struct ToolRef {
-    turn: usize,
-    /// Position in `turns[turn].steps`; `None` for a call in the turn's own items.
-    step: Option<usize>,
-    item: usize,
-    ts: i64,
-    agentish: bool,
+// Children arrive in time order, but step ranges can overlap or be out of order.
+// Among open intervals take the first in the transcript. In gaps take the last
+// step that has started, even if its end is earlier than its start.
+fn step_lookup(t: &SessionTrajectory) -> impl FnMut(i64) -> Option<u32> + use<> {
+    let mut steps = Vec::with_capacity(t.turns.iter().map(|turn| turn.steps.len()).sum());
+    for s in t.turns.iter().flat_map(|turn| &turn.steps) {
+        steps.push((s.started_at, steps.len(), s.ts, s.index));
+    }
+    steps.sort_unstable();
+    let mut steps = steps.into_iter().peekable();
+    let mut open = BinaryHeap::new();
+    let mut last = None;
+    move |ts| {
+        while let Some((_, pos, end, index)) = steps.next_if(|s| s.0 <= ts) {
+            last = last.max(Some((pos, index)));
+            open.push(Reverse((pos, end, index)));
+        }
+        while let Some(&Reverse((_, end, index))) = open.peek() {
+            if end >= ts {
+                return Some(index);
+            }
+            open.pop();
+        }
+        last.map(|(_, index)| index)
+    }
 }
 
 /// Fill `children` of `t` from `kids`, the direct sub-sessions, and mark the `tool` item each
@@ -333,15 +354,26 @@ struct ToolRef {
 /// others to the latest not-yet-claimed sub-agent-like call that began before them; failing
 /// that they hang from the step they started in.
 pub fn link_children(t: &mut SessionTrajectory, kids: &[Session]) {
-    let mut refs: Vec<ToolRef> = Vec::new();
-    let mut by_call: HashMap<String, usize> = HashMap::new();
+    if kids.is_empty() {
+        t.children.clear();
+        return;
+    }
+    let mut refs = Vec::new();
+    let mut by_call: HashMap<_, Option<usize>> =
+        kids.iter().filter_map(|kid| kid.parent_call.as_deref().map(|id| (id, None))).collect();
+    let mut candidates = Vec::new();
     for (ti, turn) in t.turns.iter().enumerate() {
         let lists = turn.steps.iter().enumerate().map(|(si, s)| (Some(si), &s.items)).chain([(None, &turn.items)]);
         for (step, items) in lists {
             for (ii, it) in items.iter().enumerate() {
                 if let TrajectoryItem::Tool { call_id, name, ts, .. } = it {
-                    by_call.entry(call_id.clone()).or_insert(refs.len());
-                    refs.push(ToolRef { turn: ti, step, item: ii, ts: *ts, agentish: spawns_agents(name) });
+                    if let Some(slot) = by_call.get_mut(call_id.as_str()) {
+                        slot.get_or_insert(refs.len());
+                    }
+                    if spawns_agents(name) {
+                        candidates.push((*ts, refs.len()));
+                    }
+                    refs.push((ti, step, ii));
                 }
             }
         }
@@ -351,60 +383,46 @@ pub fn link_children(t: &mut SessionTrajectory, kids: &[Session]) {
     order.sort_by(|a, b| start(a).cmp(&start(b)).then_with(|| a.key.cmp(&b.key)));
 
     let mut claimed = vec![false; refs.len()];
-    let mut hung: HashMap<&str, usize> = HashMap::new();
+    let mut hung = HashMap::with_capacity(kids.len());
     for k in &order {
-        if let Some(&r) = k.parent_call.as_ref().and_then(|c| by_call.get(c)) {
+        if let Some(&Some(r)) = k.parent_call.as_deref().and_then(|c| by_call.get(c)) {
             claimed[r] = true;
-            hung.insert(&k.key, r);
+            hung.insert(k.key.as_str(), r);
         }
     }
+    // Reserve explicit calls first. A timestamp tie goes to the last call in source order.
+    candidates.retain(|&(_, i)| !claimed[i]);
+    candidates.sort_unstable();
+    let mut candidates = candidates.into_iter().peekable();
+    let mut available = Vec::new();
     for k in &order {
-        // A `parent_call` that is not among these calls started it somewhere else (a sub-agent
-        // of a sub-agent, a call the transcript no longer holds): guessing by time would mislead.
-        if hung.contains_key(k.key.as_str()) || k.parent_call.is_some() {
+        if k.parent_call.is_some() || hung.contains_key(k.key.as_str()) {
             continue;
         }
-        let t0 = start(k);
-        let near = refs
-            .iter()
-            .enumerate()
-            .filter(|(i, r)| r.agentish && !claimed[*i] && r.ts <= t0)
-            .max_by_key(|(i, r)| (r.ts, *i))
-            .map(|(i, _)| i);
-        if let Some(r) = near {
-            claimed[r] = true;
-            hung.insert(&k.key, r);
+        while let Some((_, i)) = candidates.next_if(|c| c.0 <= start(k)) {
+            available.push(i);
+        }
+        if let Some(i) = available.pop() {
+            hung.insert(k.key.as_str(), i);
         }
     }
-
+    let mut fallback = None;
     let mut children = Vec::with_capacity(order.len());
     for k in order {
-        let (call_id, step) = match hung.get(k.key.as_str()) {
-            Some(&r) => {
-                let tr = &refs[r];
-                let turn = &mut t.turns[tr.turn];
-                let step = tr.step.map(|si| turn.steps[si].index);
-                let items = match tr.step {
-                    Some(si) => &mut turn.steps[si].items,
-                    None => &mut turn.items,
-                };
-                let mut call_id = None;
-                if let TrajectoryItem::Tool { call_id: c, children: ch, .. } = &mut items[tr.item] {
-                    ch.push(k.key.clone());
-                    call_id = Some(c.clone());
-                }
-                (call_id, step)
-            }
-            None => {
-                let t0 = start(k);
-                let mut steps = t.turns.iter().flat_map(|turn| &turn.steps);
-                let step = steps
-                    .clone()
-                    .find(|s| s.started_at <= t0 && t0 <= s.ts)
-                    .or_else(|| steps.rfind(|s| s.started_at <= t0))
-                    .map(|s| s.index);
-                (None, step)
-            }
+        let (call_id, step) = if let Some(&r) = hung.get(k.key.as_str()) {
+            let (ti, si, ii) = refs[r];
+            let turn = &mut t.turns[ti];
+            let step = si.map(|i| turn.steps[i].index);
+            let items = match si {
+                Some(i) => &mut turn.steps[i].items,
+                None => &mut turn.items,
+            };
+            let TrajectoryItem::Tool { call_id, children, .. } = &mut items[ii] else { unreachable!() };
+            children.push(k.key.clone());
+            (Some(call_id.clone()), step)
+        } else {
+            let lookup = fallback.get_or_insert_with(|| step_lookup(t));
+            (None, lookup(start(k)))
         };
         children.push(TrajectoryChild {
             key: k.key.clone(),
