@@ -10,12 +10,20 @@ pub(crate) fn replace_file(
     path: &std::path::Path,
     write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    use std::fs::{self, File};
+    use std::fs::{self, OpenOptions};
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::{Foundation::GENERIC_WRITE, Storage::FileSystem::DELETE};
+        options.access_mode(GENERIC_WRITE | DELETE);
     }
     let (tmp, mut file) = loop {
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -23,17 +31,67 @@ pub(crate) fn replace_file(
         if tmp == path {
             continue;
         }
-        match File::create_new(&tmp) {
+        match options.open(&tmp) {
             Ok(file) => break (tmp, file),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
     };
-    let result = write(&mut file);
-    drop(file);
-    result.and_then(|()| fs::rename(&tmp, path)).inspect_err(|_| {
+    let result = write(&mut file).and_then(|()| {
+        #[cfg(windows)]
+        if rename_open_file(&file, path)? {
+            return Ok(());
+        }
+        drop(file);
+        fs::rename(&tmp, path)
+    });
+    result.inspect_err(|_| {
         let _ = fs::remove_file(tmp);
     })
+}
+
+/// MoveFileExW can leave a name pending deletion while a reader holds the old
+/// snapshot. Request POSIX replacement first so new opens see the new file at once.
+/// Fall back to std::fs::rename on systems without FileRenameInfoEx.
+#[cfg(windows)]
+fn rename_open_file(file: &std::fs::File, path: &std::path::Path) -> std::io::Result<bool> {
+    use std::io::{Error, ErrorKind};
+    use std::mem::{offset_of, size_of};
+    use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_RENAME_INFO, FileRenameInfoEx, SetFileInformationByHandle};
+    use windows_sys::Win32::System::WindowsProgramming::{
+        FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_REPLACE_IF_EXISTS,
+    };
+
+    let name: Vec<u16> = std::path::absolute(path)?.as_os_str().encode_wide().collect();
+    if name.contains(&0) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let bytes = std::mem::size_of_val(name.as_slice());
+    let offset = offset_of!(FILE_RENAME_INFO, FileName);
+    let size =
+        u32::try_from((offset + bytes).max(size_of::<FILE_RENAME_INFO>())).map_err(|_| ErrorKind::InvalidInput)?;
+    // The header contains a HANDLE. Use pointer-aligned, zeroed storage, including
+    // the null root handle and the variable-length UTF-16 tail counted in bytes.
+    let mut storage = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
+    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: storage covers the header and every code unit, and remains alive
+    // along with the file handle for the entire synchronous system call.
+    let ok = unsafe {
+        (*info).Anonymous.Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+        (*info).FileNameLength = bytes as u32;
+        name.as_ptr().copy_to_nonoverlapping(storage.as_mut_ptr().cast::<u8>().add(offset).cast(), name.len());
+        SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfoEx, info.cast(), size)
+    };
+    if ok != 0 {
+        return Ok(true);
+    }
+    let error = Error::last_os_error();
+    match error.raw_os_error().map(|code| code as u32) {
+        Some(ERROR_INVALID_FUNCTION | ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED) => Ok(false),
+        _ => Err(error),
+    }
 }
 
 pub fn now_ms() -> i64 {
