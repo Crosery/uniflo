@@ -8,7 +8,7 @@
 
 [开发者站](https://crosery.github.io/uniflo/) · [快速开始](#快速开始) · [网页控制台](docs/console.md) · [网关 API](docs/api.md) · [Rust SDK](docs/sdk.md) · [Agent 接入](docs/agents.md) · [llms.txt](https://crosery.github.io/uniflo/llms.txt)
 
-[0.2.16 发布说明](docs/releases/v0.2.16.md)：新增 **DevEco Code (`deveco`)** 适配器（支持 34 个 harness，同时发现 DevEco Studio 内置插件多版本数据库与独立 CLI 数据库、WAL 增量跟随、`snip`/`debug-state` 兼容与单色几何 SVG 品牌图标）。
+[0.2.17 发布说明](docs/releases/v0.2.17.md) 介绍大批量会话用量统计和子代理轨迹的提速，以及控制台搜索、键盘操作和目录展开的修复。
 
 ![会话视图](docs/assets/demo.png)
 
