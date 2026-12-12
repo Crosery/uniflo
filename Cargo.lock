@@ -1530,6 +1530,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "dirs",
+ "indexmap",
  "libc",
  "memchr",
  "notify",

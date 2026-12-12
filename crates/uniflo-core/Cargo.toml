@@ -13,6 +13,7 @@ uniflo-schema.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 dirs.workspace = true
+indexmap.workspace = true
 memchr.workspace = true
 notify.workspace = true
 ruzstd.workspace = true

@@ -478,3 +478,40 @@ fn directories_without_a_common_drive_keep_the_unrooted_bucket() {
     let row = &got.rows[0];
     assert_eq!((row.key.as_str(), row.label.as_str(), row.sessions, row.prompts), ("", "(no cwd)", 2, 2));
 }
+
+#[test]
+fn replacing_and_removing_sources_preserves_every_remaining_ledger_and_snapshot() {
+    use std::path::PathBuf;
+    let mut index = UsageIndex::default();
+    let paths: Vec<_> = (0..128).map(|i| PathBuf::from(format!("root/{i:03}"))).collect();
+    let mut expected = BTreeMap::new();
+    for (i, path) in paths.iter().enumerate().rev() {
+        let mut source = SourceLedger::queued(i, "test".into());
+        source.phase = Phase::Ready;
+        source.ledgers.insert(format!("k{i}"), Ledger::priced(i as u64));
+        index.put_source(path.clone(), source);
+        index.ledger_mut(path, "shared", 0).unwrap().totals.input = i as u64;
+        expected.insert(path, i as u64);
+    }
+    let snapshot = index.source_snapshot();
+    for (i, path) in paths.iter().enumerate().step_by(2) {
+        index.remove_source(path).unwrap();
+        expected.remove(path);
+        assert!(index.view(&format!("k{i}")).is_none());
+        if i % 4 == 0 {
+            let source = SourceLedger::queued(i, "test".into());
+            index.put_source(path.clone(), source);
+            index.ledger_mut(path, "shared", 0).unwrap().totals.input = 500 + i as u64;
+            expected.insert(path, 500 + i as u64);
+        }
+        let got: Vec<_> = index.ledgers("shared").iter().map(|l| l.totals.input).collect();
+        assert_eq!(got, expected.values().copied().collect::<Vec<_>>());
+        for (p, value) in &expected {
+            assert_eq!(index.source(p).unwrap().ledgers["shared"].totals.input, *value);
+        }
+    }
+    for (path, source) in snapshot {
+        assert_eq!(source.ledgers["shared"].totals.input, paths.iter().position(|p| *p == path).unwrap() as u64);
+    }
+    assert_eq!((index.progress().done, index.progress().total), (64, 96));
+}

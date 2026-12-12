@@ -2,7 +2,7 @@
 
 > 守护进程如何从各 harness 的会话存储得到统一、实时的会话与事件流。
 
-状态：`current` · 更新：2026-11-26
+状态：`current` · 更新：2026-12-12
 
 ## 数据流
 
@@ -77,6 +77,8 @@ Session.family（family.rs）· /v1/sessions/{key}/trajectory（trajectory.rs）
 
 - **回合**：非注入的 `user_message` 或 `turn_start` 开一个新回合，中间没有任何活动的相邻边界合并成一个。
 - **步骤模型**：事件自带 `model` 优先，否则取该会话最近一条 assistant 消息 / 元数据的模型。
+- **用量索引**使用 `indexmap::IndexMap` 按源路径保存账本。反向索引从会话键指向表内位置，单源读直接按位置取值，多源读按原路径排序再合并。位置只在 `UsageIndex` 内部有效，移除源时用尾项填补空位并同步修正尾项的所有反向引用。缓存和快照依然记录源路径，不持久化位置。
+- **报表聚合**按会话遍历。会话、项目等互斥分组直接累加会话数，模型和时间分组在折叠尾行时按输入序号去重。金额严格按原排序顺序相加，保留浮点舍入行为。
 - **家族合计**：`Session.family` 是本会话加全部后代会话（经 `parent` 链递归）的 `usage` 之和，存在引擎的会话快照里，不另起账本。`refresh_sessions` 在 `usage` 变化时，对变化的会话、它们的所有祖先（以及自带后代的会话本身）重算 `family`：每次更新按 `parent` 建一次父子索引（`family::Forest`，O(会话数)），只算受影响的那几个会话的子树，不是每次列表请求都算；叶子会话的更新沿 `parent` 链找不到祖先，也不建索引。新会话出现、会话被移除、`parent` 变化时同样重算祖先，`index()` 结束时全量算一次。变化了的会话（祖先在内）都作为 `session` envelope 推送。
 - **会话链路**：`GET /v1/sessions/{key}/trajectory` 不进账本。`Engine::session_trajectory` 用 `Adapter::read_all` 按源文件顺序（含重复的 usage 事件，不是 `history()` 去重后的）把该会话的记录流式喂给 `trajectory::Builder`，它内部用一个 `Ledger` 算每一步的数字（所以与 `/usage` 同一步一致，也用同一套价格路径），再把记录按"usage 之前的归后一个 usage"归组；`link_children` 把直接子会话挂到启动它们的调用上。只保留预览，内存与会话大小无关。
 - **每步费用拆分**：`pricing::catalog::Rates` 是价格段 + 分档 + `cache_write` 缺省值的唯一落点，`step_cost`、`Loaded::price`（费用）与 `Loaded::rates`（`cost_parts` / `price`）都从它出，所以拆分不会和金额各算各的。

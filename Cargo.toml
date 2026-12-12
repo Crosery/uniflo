@@ -24,6 +24,7 @@ clap = { version = "4", features = ["derive", "env"] }
 dirs = "6"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 libc = "0.2"
+indexmap = "2"
 memchr = "2"
 notify = "8"
 nucleo-matcher = "0.3"
