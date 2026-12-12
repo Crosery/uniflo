@@ -18,7 +18,7 @@ use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uniflo_core::procs::ProcCache;
-use uniflo_core::util::{home, json_arg, pid_alive, str_of, string_of, text_of, ts};
+use uniflo_core::util::{home, pid_alive, str_of, string_of, text_of, ts};
 use uniflo_core::{Cx, HarnessInfo, JsonlAdapter, LineDecoder, LiveSession, SourceId};
 use uniflo_schema::{Body, Usage};
 
@@ -273,98 +273,9 @@ impl LineDecoder for PrimeDecoder {
 }
 
 fn message(m: &Value, lid: &str, t: i64, cx: &mut Cx<'_, ()>) {
-    let t = if t > 0 { t } else { m.get("timestamp").and_then(ts).unwrap_or(0) };
-    let content = m.get("content").unwrap_or(&Value::Null);
-    match str_of(m, "role").unwrap_or("") {
-        "user" => user(content, lid, t, cx),
-        "assistant" => assistant(m, content, lid, t, cx),
-        "toolResult" => {
-            cx.emit(
-                lid,
-                t,
-                Body::ToolResult {
-                    call_id: str_of(m, "toolCallId").unwrap_or("").to_owned(),
-                    name: string_of(m, "toolName"),
-                    output: text_of(content),
-                    is_error: m.get("isError").and_then(Value::as_bool).unwrap_or(false),
-                },
-            );
-        }
-        "bashExecution" => {
-            let text = format!("$ {}\n{}", str_of(m, "command").unwrap_or(""), str_of(m, "output").unwrap_or(""));
-            cx.emit(lid, t, Body::System { subtype: "bash".into(), text });
-        }
-        role @ ("system" | "developer") => {
-            cx.emit(lid, t, Body::System { subtype: role.to_owned(), text: text_of(content) });
-        }
-        role => cx.unknown(format!("message.role={role}")),
-    }
-}
-
-fn user(content: &Value, lid: &str, t: i64, cx: &mut Cx<'_, ()>) {
-    let mut text = String::new();
-    if let Value::Array(blocks) = content {
-        for (i, b) in blocks.iter().enumerate() {
-            if str_of(b, "type") == Some("tool_result") {
-                cx.emit(
-                    format!("{lid}#{i}"),
-                    t,
-                    Body::ToolResult {
-                        call_id: str_of(b, "tool_use_id").unwrap_or("").to_owned(),
-                        name: None,
-                        output: text_of(b.get("content").unwrap_or(&Value::Null)),
-                        is_error: b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
-                    },
-                );
-            } else {
-                let piece = text_of(&Value::Array(vec![b.clone()]));
-                if !piece.is_empty() {
-                    if !text.is_empty() {
-                        text.push('\n');
-                    }
-                    text.push_str(&piece);
-                }
-            }
-        }
-    } else {
-        text = text_of(content);
-    }
-    if !text.is_empty() {
-        let synthetic = text.starts_with("[Wait interrupted") || text.starts_with("<system-reminder>");
-        cx.emit(lid.to_owned(), t, Body::UserMessage { text, synthetic });
-    }
-}
-
-fn assistant(m: &Value, content: &Value, lid: &str, t: i64, cx: &mut Cx<'_, ()>) {
-    let model = string_of(m, "model");
-    if let Some(model) = &model {
-        cx.meta().model = Some(model.clone());
-    }
-    let mut calls = 0;
-    let mut texts = 0;
-    for (i, b) in content.as_array().map(Vec::as_slice).unwrap_or_default().iter().enumerate() {
-        let body = match str_of(b, "type").unwrap_or("") {
-            "text" => {
-                texts += 1;
-                Body::AssistantMessage { text: str_of(b, "text").unwrap_or("").to_owned(), model: model.clone() }
-            }
-            "thinking" => Body::Reasoning { text: str_of(b, "thinking").unwrap_or("").to_owned() },
-            "redactedThinking" | "redacted_thinking" => Body::Reasoning { text: "[redacted]".into() },
-            "toolCall" | "tool_use" => {
-                calls += 1;
-                Body::ToolCall {
-                    call_id: str_of(b, "id").unwrap_or("").to_owned(),
-                    name: str_of(b, "name").unwrap_or("").to_owned(),
-                    input: json_arg(b.get("arguments").or_else(|| b.get("input")).unwrap_or(&Value::Null)),
-                }
-            }
-            other => {
-                cx.unknown(format!("assistant.block={other}"));
-                continue;
-            }
-        };
-        cx.emit(format!("{lid}#{i}"), t, body);
-    }
+    let Some(crate::pi_message::Reply { model, text_only, ts: t }) = crate::pi_message::message(m, lid, t, cx) else {
+        return;
+    };
     if let Some(u) = m.get("usage").filter(|u| u.is_object()) {
         let n = |a: &str| u.get(a).and_then(Value::as_u64).unwrap_or(0);
         let usage = Usage {
@@ -373,7 +284,7 @@ fn assistant(m: &Value, content: &Value, lid: &str, t: i64, cx: &mut Cx<'_, ()>)
             cache_read: n("cacheRead"),
             cache_write: n("cacheWrite"),
             reasoning: 0,
-            model: model.clone(),
+            model,
             cost_usd: reported_cost(u.pointer("/cost/total").or_else(|| u.get("cost"))),
         };
         cx.emit(format!("{lid}:usage"), t, Body::Usage(usage));
@@ -382,7 +293,7 @@ fn assistant(m: &Value, content: &Value, lid: &str, t: i64, cx: &mut Cx<'_, ()>)
         if ends_turn_reason(stop) {
             cx.emit(format!("{lid}:end"), t, Body::TurnEnd { reason: Some(stop.to_owned()) });
         }
-    } else if calls == 0 && texts > 0 {
+    } else if text_only {
         cx.emit(format!("{lid}:end"), t, Body::TurnEnd { reason: None });
     }
 }

@@ -49,6 +49,8 @@ pub mod openclaw;
 pub mod opencode;
 #[cfg(feature = "pi")]
 pub mod pi;
+#[cfg(any(feature = "pi", feature = "prime"))]
+mod pi_message;
 #[cfg(feature = "prime")]
 pub mod prime;
 #[cfg(feature = "reasonix")]
@@ -123,3 +125,6 @@ pub fn all() -> Vec<Arc<dyn Adapter>> {
     v.extend(openclaw::adapters());
     v
 }
+
+#[cfg(all(test, feature = "pi", feature = "prime"))]
+mod pi_contract;

@@ -62,34 +62,42 @@ pub fn text_of(content: &Value) -> String {
         Value::String(s) => s.clone(),
         Value::Array(items) => {
             let mut out = String::new();
-            for it in items {
-                let piece = match it {
-                    Value::String(s) => s.clone(),
-                    Value::Object(o) => {
-                        if let Some(t) = o.get("text").and_then(Value::as_str) {
-                            t.to_owned()
-                        } else if let Some(t) = o.get("content") {
-                            text_of(t)
-                        } else if let Some(t) = o.get("type").and_then(Value::as_str) {
-                            format!("[{t}]")
-                        } else {
-                            continue;
-                        }
-                    }
-                    _ => continue,
-                };
-                if piece.is_empty() {
-                    continue;
-                }
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(&piece);
+            for item in items {
+                append_text_block(&mut out, item);
             }
             out
         }
         Value::Null => String::new(),
         other => other.to_string(),
+    }
+}
+
+/// Append one array element, omitting empty blocks and separating visible ones
+/// by newlines. Objects outside arrays still use the JSON fallback in `text_of`.
+pub fn append_text_block(out: &mut String, item: &Value) {
+    let owned;
+    let piece = match item {
+        Value::String(s) => s.as_str(),
+        Value::Object(o) => {
+            if let Some(t) = o.get("text").and_then(Value::as_str) {
+                t
+            } else if let Some(t) = o.get("content") {
+                owned = text_of(t);
+                &owned
+            } else if let Some(t) = o.get("type").and_then(Value::as_str) {
+                owned = format!("[{t}]");
+                &owned
+            } else {
+                return;
+            }
+        }
+        _ => return,
+    };
+    if !piece.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(piece);
     }
 }
 
