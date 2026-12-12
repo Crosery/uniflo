@@ -135,6 +135,17 @@ export async function checkContinuity({ cdp, report, load, waitFor, shot, viewpo
     await new Promise(requestAnimationFrame);
     return button === document.activeElement && top === list.scrollTop && list.querySelector('[data-key="claude:boundary"] .row-title').textContent === 'updated';
   }));
+  check('a time tick does not replace unrelated families', await run(async () => {
+    const button = document.querySelector('.kid-tog');
+    const now = Date.now;
+    try {
+      Date.now = () => now() + 3600000;
+      const s = sessions.get('claude:boundary');
+      upsertSession({...s, title:'next'});
+      await new Promise(requestAnimationFrame);
+      return button === document.querySelector('.kid-tog') && button.isConnected;
+    } finally { Date.now = now; }
+  }));
   check('Enter during composition keeps the filter focused', await run(() => {
     const input = document.querySelector('#q');
     input.focus();

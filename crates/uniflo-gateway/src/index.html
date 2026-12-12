@@ -2785,6 +2785,7 @@ function patchRoots(list, entries) {
       el?.remove();
       template.innerHTML = html();
       el = template.content.firstElementChild;
+      for (const n of $$(".age[data-ts]", el)) n.textContent = age(Number(n.dataset.ts));
       el.rootKey = key;
       el.version = version;
       el.harnessName = name;
@@ -2984,7 +2985,7 @@ function rowHtml(s) {
     <span class="ricon htile" style="--h:${hue(s.harness)}">${hicon(s.harness)}${s.status === "work" ? '<i class="live-ring"></i>' : ""}</span>
     <div class="row-main"><span class="row-title txt">${esc(label(s))}</span>
       <div class="row-meta">${orphan}<span class="cwd txt">${esc(base(s.cwd) || s.harness)}</span>${s.archived ? '<span class="tag acc" title="源文件已清理，内容来自精简归档">已归档</span>' : ""}</div></div>
-    <div class="row-side"><span class="age" data-ts="${s.updated_at}">${age(s.updated_at)}</span>${v >= 0.01 ? `<span class="row-cost${fam ? " fam" : ""}" title="${esc(fam ? familyTip(s) : `API 等价成本 ${cost}`)}" data-v="${v}">${esc(cost)}</span>` : ""}</div>
+    <div class="row-side"><span class="age" data-ts="${s.updated_at}"></span>${v >= 0.01 ? `<span class="row-cost${fam ? " fam" : ""}" title="${esc(fam ? familyTip(s) : `API 等价成本 ${cost}`)}" data-v="${v}">${esc(cost)}</span>` : ""}</div>
   </div>`;
 }
 function skeletonList() {
