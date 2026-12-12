@@ -910,9 +910,8 @@ details[open] > summary .chev, .t3-group-row[aria-expanded=true] .chev { transfo
 #s-f { flex: 1 1 0; font-size: var(--fs-xs); }
 .big-search .divider { width: 1px; height: 24px; background: var(--border-2); flex: none; }
 .big-search .btn { height: 40px; padding: 0 18px; border-radius: 10px; }
-.hint-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: var(--fs-xs); }
-.hint-row .chip { height: 24px; font-family: var(--font-mono); font-size: 11.5px; }
-#s-index:empty { display: none; }
+.s-ex { display: contents; }
+#s-index:empty, #s-status:empty, #s-results:empty, #v-search .page:has(#s-home:not([hidden])) #s-index.quiet { display: none; }
 #s-index .notice { align-items: center; }
 #s-index .grow { flex: 1; min-width: 0; }
 #s-index > #fts-foreign { align-items: flex-start; margin-bottom: 8px; }
@@ -956,7 +955,9 @@ mark { background: var(--mark); color: var(--mark-text); border-radius: 3px; pad
 .hrow .age.work { color: var(--work); }
 .hnone { margin: 0; padding: 8px 0; font-size: var(--fs-sm); color: var(--text-3); }
 .hchips { display: flex; flex-wrap: wrap; gap: 6px; }
-.hchips .chip { font-family: var(--font-mono); }
+.hchips .chip { font-family: var(--font-mono); max-width: 100%; overflow: hidden; }
+.hchips .chip .txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hrow .age.work::before { content: "运行 "; }
 .hsyn { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 9px 16px; margin: 0; font-size: var(--fs-sm); }
 .hsyn dt, .hsyn dd { margin: 0; }
 .hsyn dd { color: var(--text-3); }
@@ -1243,6 +1244,10 @@ body.redact .txt, body.redact pre, body.redact .md, body.redact .snip, body.reda
 }
 @media (max-width: 960px) {
   .shome { grid-template-columns: minmax(0, 1fr); }
+  .hcol { display: contents; }
+  #h-index { order: 2; }
+  .hcard[aria-labelledby="h-syn-t"] { order: 1; }
+  .hchips .chip { min-height: 34px; }
   .plan-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 760px) {
@@ -1496,42 +1501,43 @@ SOFTWARE.
 <section class="view" id="v-search" role="tabpanel" data-view="search" hidden>
   <div class="page narrow">
     <div class="page-h search-hero"><div><h1>全文检索</h1>
-      <p>按<b>会话里说过的话</b>找会话：消息正文、思考、工具参数与工具输出都会被检索，命中后可直接跳到那一步。侧栏的搜索框只匹配标题、目录、harness 等会话信息，不看对话内容。</p></div></div>
+      <p>查找<b>会话里说过的话</b>、思考、工具参数与工具输出。侧栏的搜索框只查会话信息。</p></div></div>
     <form class="big-search" id="s-form" role="search">
       <svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-      <input id="s-q" type="search" placeholder="搜索正文，例如 缓存击穿 或 parse_rel" aria-label="检索正文" autocomplete="off" spellcheck="false">
+      <input id="s-q" type="search" placeholder="搜索消息、代码或报错" aria-label="检索正文" autocomplete="off" spellcheck="false">
       <span class="divider"></span>
       <input class="mono" id="s-f" placeholder="会话过滤：h:claude since:7d" aria-label="会话过滤（会话搜索语法）" autocomplete="off" spellcheck="false">
       <button class="btn primary" type="submit">搜索</button>
     </form>
-    <div class="hint-row s-ex"><span class="muted">试试</span><button type="button" class="chip" data-example="error">error</button><button type="button" class="chip" data-example="&quot;not found&quot;">"not found"</button>
-      <span class="muted">· 多个词需同时出现，<code>"引号"</code> 内为短语，<code>-词</code> 排除；中文与代码片段按子串匹配</span></div>
     <div id="s-index" role="status" data-state=""></div>
     <div class="status-line" id="s-status" role="status"></div>
     <div class="sres" id="s-results"></div>
     <button class="btn" id="s-more" hidden>加载更多会话</button>
     <div class="shome" id="s-home" hidden>
       <div class="hcol">
+        <section class="hcard" id="h-recent" aria-labelledby="h-recent-t" hidden></section>
         <section class="hcard" id="h-sessions" aria-labelledby="h-sessions-t"></section>
         <section class="hcard" aria-labelledby="h-syn-t">
           <h2 id="h-syn-t">检索语法</h2>
           <dl class="hsyn">
-            <dt><code>a b</code></dt><dd>两个词同时出现</dd>
+            <dt><code>a b</code></dt><dd>两个词同时出现，中文和代码按子串匹配</dd>
             <dt><code>"a b"</code></dt><dd>整句短语</dd>
             <dt><code>-a</code></dt><dd>排除含 a 的内容</dd>
-            <dt><code>h:claude</code></dt><dd>只看某个 harness（右侧过滤框）</dd>
-            <dt><code>s:work</code></dt><dd>只看某种状态：work / idle</dd>
+            <dt><code>h:claude</code></dt><dd>按 harness 过滤</dd>
+            <dt><code>s:work</code></dt><dd>按状态过滤（work / idle）</dd>
             <dt><code>since:7d</code></dt><dd>最近 7 天有活动的会话</dd>
             <dt><code>in:dir</code></dt><dd>目录里含 dir 的会话</dd>
           </dl>
         </section>
       </div>
       <div class="hcol">
-        <section class="hcard" id="h-index" aria-labelledby="h-index-t"></section>
         <section class="hcard" aria-labelledby="h-try-t">
-          <h2 id="h-try-t">试试这些</h2>
+          <h2 id="h-try-t">搜索示例</h2>
           <div class="hchips">
-            <button type="button" class="chip s-try" data-example="error">error</button>
+            <span class="s-ex">
+              <button type="button" class="chip s-try" data-example="error">error</button>
+              <button type="button" class="chip s-try" data-example="&quot;not found&quot;">"not found"</button>
+            </span>
             <button type="button" class="chip s-try" data-example="&quot;permission denied&quot;">"permission denied"</button>
             <button type="button" class="chip s-try" data-example="timeout -retry">timeout -retry</button>
             <button type="button" class="chip s-try" data-example="TODO">TODO</button>
@@ -1539,7 +1545,7 @@ SOFTWARE.
             <button type="button" class="chip s-try" data-example="npm install" data-filter="h:claude">npm install · h:claude</button>
           </div>
         </section>
-        <section class="hcard" id="h-recent" aria-labelledby="h-recent-t" hidden></section>
+        <section class="hcard" id="h-index" aria-labelledby="h-index-t"></section>
       </div>
     </div>
   </div>
@@ -2507,11 +2513,12 @@ const label = (s) => s.title || s.preview || s.id;
 const fmtN = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e4 ? (n / 1e3).toFixed(1) + "k" : String(n ?? 0));
 const tok = (n) => { n = n || 0; return n >= 1e9 ? (n / 1e9).toFixed(2) + "B" : n >= 1e6 ? (n / 1e6).toFixed(n >= 1e8 ? 0 : 1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(n >= 1e5 ? 0 : 1) + "k" : String(n); };
 const full = (n) => (n ?? 0).toLocaleString("en-US");
+const usd = [0, 2].map((digits) => new Intl.NumberFormat("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits }));
 function money(v) {
   if (v == null) return "—";
   if (v === 0) return "$0.00";
   if (v < 0.01) return "<$0.01";
-  return "$" + v.toLocaleString("en-US", { minimumFractionDigits: v >= 1000 ? 0 : 2, maximumFractionDigits: v >= 1000 ? 0 : 2 });
+  return "$" + usd[v >= 1000 ? 0 : 1].format(v);
 }
 const bytes = (n) => { n = n || 0; const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0; while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; } return (i ? n.toFixed(n >= 100 ? 0 : 1) : n) + " " + u[i]; };
 const dur = (ms) => (ms < 1000 ? ms + "ms" : ms < 60000 ? (ms / 1000).toFixed(1) + "s" : ms < 3600_000 ? Math.round(ms / 60000) + " 分钟" : (ms / 3600_000).toFixed(1) + " 小时");
@@ -2731,6 +2738,13 @@ const viewEnter = {};
 function showView(v, push = false) {
   if (!VIEWS.includes(v)) v = "sessions";
   const changed = v !== view;
+  if (changed && view === "search") {
+    clearTimeout(FI.timer);
+    FI.seq++;
+    if (S.timer) $("#s-results").replaceChildren();
+    clearTimeout(S.timer);
+    S.timer = null;
+  }
   view = v;
   for (const b of $$("#nav [data-view]")) {
     const on = b.dataset.view === v;
@@ -2755,6 +2769,36 @@ function sortOrder() {
     order.sort((a, b) => (workSince(sessions.get(a)) || Infinity) - (workSince(sessions.get(b)) || Infinity) || (a < b ? -1 : 1));
   }
 }
+// Keep one DOM node per visible root. Work with the actual children so removed
+// families do not stay reachable through a second long-lived session cache.
+function patchRoots(list, entries) {
+  const prior = new Map([...list.children].map((el) => [el.rootKey, el]));
+  const focus = document.activeElement?.closest("#list [data-kids]")?.dataset;
+  for (const el of [...list.children]) if (!entries.has(el.rootKey)) el.remove();
+  let cursor = list.firstElementChild;
+  const template = document.createElement("template");
+  for (const [key, { version, html }] of entries) {
+    let el = prior.get(key);
+    const name = typeof version === "object" ? hname(version.harness) : null;
+    if (!el || el.version !== version || el.harnessName !== name) {
+      if (el === cursor) cursor = cursor.nextElementSibling;
+      el?.remove();
+      template.innerHTML = html();
+      el = template.content.firstElementChild;
+      el.rootKey = key;
+      el.version = version;
+      el.harnessName = name;
+    } else if (name !== null) {
+      el.firstElementChild.classList.toggle("sel", key === selected);
+    }
+    if (el !== cursor) list.insertBefore(el, cursor);
+    else cursor = cursor.nextElementSibling;
+  }
+  if (focus && !list.contains(document.activeElement)) {
+    const buttons = $$(`[data-kids="${CSS.escape(focus.kids)}"]`, list);
+    (buttons.find((b) => b.dataset.act === focus.act) || buttons[0])?.focus({ preventScroll: true });
+  }
+}
 let listQueued = false;
 function renderList() {
   if (listQueued) return;
@@ -2763,12 +2807,24 @@ function renderList() {
     listQueued = false;
     const all = order.map((k) => sessions.get(k)).filter(Boolean);
     const tree = sessionTree(all), out = [];
-    let html = "";
+    const entries = new Map();
+    const add = (s) => {
+      // Snapshot and stream updates replace session objects. Plain roots depend
+      // only on this object, the harness name and selection. Families also depend
+      // on descendants, fold state and orphan status, so compare their full output.
+      if (!s.parent && !tree.kids.has(s.key)) {
+        out.push(s.key);
+        entries.set(s.key, { version: s, html: () => `<div class="node">${rowHtml(s)}</div>` });
+      } else {
+        const html = nodeHtml(s, tree, out);
+        entries.set(s.key, { version: html, html: () => html });
+      }
+    };
     if (filtered()) {
       if (isPureWorkFilter($("#q").value.trim())) {
         tree.roots.sort((a, b) => (tree.fam.get(a.key)?.workSince ?? Infinity) - (tree.fam.get(b.key)?.workSince ?? Infinity) || (a.key < b.key ? -1 : 1));
       }
-      html = tree.roots.map((s) => nodeHtml(s, tree, out)).join("");
+      tree.roots.forEach(add);
     } else {
       // Working families first, then the rest bucketed by the calendar day of their latest activity.
       const today = new Date(); today.setHours(0, 0, 0, 0);
@@ -2778,19 +2834,22 @@ function renderList() {
         const f = tree.fam.get(s.key);
         groups[f.work ? 0 : f.updated >= t0 ? 1 : f.updated >= y0 ? 2 : f.updated >= w0 ? 3 : 4][1].push(s);
       }
-      html = groups.filter(([, g]) => g.length).map(([name, g]) => {
+      for (const [name, g] of groups) {
+        if (!g.length) continue;
         // 工作中 keeps stable queue order by current work entry; the rest go by latest activity
         g.sort(name === "工作中"
           ? (a, b) => tree.fam.get(a.key).workSince - tree.fam.get(b.key).workSince || (a.key < b.key ? -1 : 1)
           : (a, b) => tree.fam.get(b.key).updated - tree.fam.get(a.key).updated || (a.key < b.key ? -1 : 1));
-        return `<div class="group-h${name === "工作中" ? " live" : ""}">${name === "工作中" ? '<span class="dot work"></span>' : ""}<span>${name}</span></div>` + g.map((s) => nodeHtml(s, tree, out)).join("");
-      }).join("");
+        entries.set(name, { version: name, html: () => `<div class="group-h${name === "工作中" ? " live" : ""}">${name === "工作中" ? '<span class="dot work"></span>' : ""}<span>${name}</span></div>` });
+        g.forEach(add);
+      }
     }
     shown = out;
-    $("#list").innerHTML = all.length ? html : `<div class="empty"><h3>没有匹配的会话</h3><p>试试 <kbd>s:work</kbd> 或换个关键词</p></div>`;
+    if (!all.length) entries.set(null, { version: "empty", html: () => `<div class="empty"><h3>没有匹配的会话</h3><p>试试 <kbd>s:work</kbd> 或换个关键词</p></div>` });
+    patchRoots($("#list"), entries);
     const work = all.filter((s) => s.status === "work").length, badge = $("#rb-work");
     badge.hidden = !work;
-    badge.textContent = work;
+    if (badge.textContent !== String(work)) badge.textContent = work;
   });
 }
 const tile = (id, cls = "") => `<span class="htile ${cls}" style="--h:${hue(id)}">${hicon(id)}</span>`;
@@ -2932,12 +2991,25 @@ function skeletonList() {
   $("#list").innerHTML = Array.from({ length: 9 }, () => `<div class="row"><span class="sk" style="width:30px;height:30px;border-radius:8px"></span><div class="row-main"><div class="sk" style="height:12px;width:${50 + Math.random() * 40}%"></div><div class="sk" style="height:10px;width:40%;margin-top:7px"></div></div></div>`).join("");
 }
 
-let searchSeq = 0, searchTimer = null;
+let searchSeq = 0, searchTimer = null, appliedQuery = null;
+async function openFirst(input) {
+  const q = input.value.trim();
+  if (appliedQuery !== q) {
+    clearTimeout(searchTimer);
+    try { await runSearch(); } catch (e) { toast(e.message, true); return; }
+    await new Promise(requestAnimationFrame);
+  }
+  if (input === document.activeElement && appliedQuery === q && input.value.trim() === q && shown.length) {
+    input.blur();
+    select(shown[0]);
+  }
+}
 async function runSearch() {
   const q = $("#q").value.trim();
   const mine = ++searchSeq;
   const r = await api("sessions", "/v1/sessions", { q, limit: LIST_LIMIT });
-  if (mine !== searchSeq) return r;
+  if (mine !== searchSeq || q !== $("#q").value.trim()) return r;
+  appliedQuery = q;
   sessions = new Map(r.body.map((s) => [s.key, s]));
   order = r.body.map((s) => s.key);
   for (const s of r.body) trackStatus(s);
@@ -5002,7 +5074,7 @@ function turnEnded(s, took) {
 }
 
 // ---------------------------------------------------------------- usage view
-const U = { seq: 0, data: null, kids: new Map(), open: new Set(), root: null };
+const U = { seq: 0, data: null, root: null };
 const uFilter = (param) => ({ config: { placeholder: "搜索…", onChange(value) { setp({ [param]: value || null, ...(param === "up" ? { under: null } : {}) }); loadUsage(); } }, render: { item: comboItem } });
 const uCombo = {
   h: makeCombo("#u-h", { ...uFilter("uh"), empty: "没有匹配的 harness" }),
@@ -5072,26 +5144,39 @@ function uParams(st, w, extra = {}) {
   return { q: st.h ? "h:" + st.h : undefined, model: st.m || undefined, under: st.p || undefined, since: w.since, until: w.until, tz: TZ || undefined, ...extra };
 }
 const qs = (o) => new URLSearchParams(Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== "")).toString();
+// Presentation controls can change while the next report is loading. Keep the
+// displayed report's filters, range and dimension tied to its actual rows.
+function syncUsageDisplay(st) {
+  const { sort, asc, unpriced } = uState();
+  Object.assign(st, { sort, asc, unpriced });
+}
 async function loadUsage() {
   const st = uState(), w = uWindow(st), mine = ++U.seq;
   renderUsageControls(st);
   const status = $("#u-status");
   status.className = "status-line";
   status.textContent = U.data ? "更新中…" : "加载中…";
+  U.request?.abort();
+  const { signal } = U.request = new AbortController();
   const memo = new Map();
-  const get = (o) => { const k = qs(o); if (!memo.has(k)) memo.set(k, getJson("/v1/usage", o)); return memo.get(k); };
+  const get = (o) => {
+    const key = qs(o);
+    if (!memo.has(key)) memo.set(key, getJson("/v1/usage", o, { signal }));
+    return memo.get(key);
+  };
   const tableParams = st.group === "dir"
     ? uParams(st, w, { group_by: "dir", under: st.under || st.p || undefined, depth: 1 })
     : uParams(st, w, { group_by: st.group });
   try {
     const pw = prevWindow(st);
     const [table, kpi, pricing, optModels, optProjects, optHarnesses, prev] = await Promise.all([
-      get(tableParams), get(uParams(st, w, { group_by: "model" })), getJson("/v1/pricing").catch(() => null),
+      get(tableParams), get(uParams(st, w, { group_by: "model" })), getJson("/v1/pricing", {}, { signal }).catch(() => null),
       get({ group_by: "model", since: w.since, until: w.until, tz: TZ || undefined }),
       get({ group_by: "project", since: w.since, until: w.until, tz: TZ || undefined }),
       get({ group_by: "harness", since: w.since, until: w.until, tz: TZ || undefined }),
-      pw ? getJson("/v1/usage", uParams(st, pw, { group_by: "harness", limit: 1 })).catch(() => null) : null,
+      pw ? get(uParams(st, pw, { group_by: "harness", limit: 1 })).catch(() => null) : null,
     ]);
+    if (signal.aborted) return;
     // Series of the stacked chart: the top six of the stack dimension by cost, each with its daily totals.
     const dim = st.stack === "model" ? kpi : await get(uParams(st, w, { group_by: "harness" }));
     const top = dim.rows.filter((r) => r.cost_usd > 0).slice(0, 6);
@@ -5106,9 +5191,12 @@ async function loadUsage() {
     if (mine !== U.seq) return;
     if (st.group !== "dir" || !st.under) U.root = st.group === "dir" ? table.under : U.root;
     if (root) U.root = root;
+    syncUsageDisplay(st);
+    U.data?.pending.forEach((ac) => ac.abort());
     U.data = { st, w, table, kpi, pricing, days, prev: prev?.totals || null, series: top.map((r, i) => ({ key: r.key, label: r.label, rows: perSeries[i].rows })), optModels, optProjects, optHarnesses, query: qs(tableParams), kpiQuery: qs(uParams(st, w, { group_by: "model" })) };
-    U.kids.clear();
-    U.open.clear();
+    U.data.kids = new Map();
+    U.data.open = new Set();
+    U.data.pending = new Map();
     renderUsage();
     const ix = kpi.indexing;
     status.textContent = ix && !ix.ready ? `用量索引仍在后台建立（${ix.done}/${ix.total} 个会话），数字会继续增长。` : "";
@@ -5313,7 +5401,8 @@ function nameCell(r, st, depth = 0) {
   if (st.group === "project") return `<span class="cellname txt" title="${esc(r.key)}"><span>${esc(r.key ? base(r.key) : r.label)}</span><span class="sub2">${esc(r.key)}</span></span>`;
   if (st.group === "day") return `<span class="cellname">${esc(r.key ? dayLabel(r.key) : r.label)}</span>`;
   const self = r.label === ".";
-  const tw = self ? `<span class="tw blank"></span>` : `<button class="tw" data-expand="${esc(r.key)}" aria-expanded="${U.open.has(r.key)}" aria-label="展开 ${esc(r.label)}">${icon("chev")}</button>`;
+  const open = U.data.open.has(r.key), busy = U.data.pending.has(r.key);
+  const tw = self ? `<span class="tw blank"></span>` : `<button class="tw" data-expand="${esc(r.key)}" aria-expanded="${open}" aria-busy="${busy}" aria-label="${open ? "收起" : "展开"} ${esc(r.label)}">${busy ? '<span class="spin"></span>' : icon("chev")}</button>`;
   return `<span class="cellname" style="padding-left:${depth * 20}px" title="${esc(r.key)}">${tw}${self ? `<span class="muted">（此目录本身）</span>` : `<button class="linkish mono txt" data-under="${esc(r.key)}">${esc(r.label)}</button>`}</span>`;
 }
 function rowCells(r, share) {
@@ -5324,7 +5413,8 @@ function rowCells(r, share) {
       : `<td data-k="${k}" data-v="${r[k]}" title="${full(r[k])}">${k === "sessions" || k === "prompts" || k === "steps" ? full(r[k]) : tok(r[k])}</td>`).join("");
 }
 function renderUsageTable() {
-  const { st, table } = U.data;
+  const { st, table, open, kids } = U.data;
+  const focused = document.activeElement?.closest("#u-table button");
   const head = `<thead><tr>${UCOLS.map(([k, n]) => {
     const on = st.sort === k;
     const title = k === "cost_usd" ? "费用（API 等价）" : k === "label" ? ({ harness: "Harness", model: "模型", project: "项目", dir: "目录", day: "日期" }[st.group]) : n;
@@ -5334,23 +5424,42 @@ function renderUsageTable() {
   const walk = (list, depth) => {
     for (const r of sortRows(list, st)) {
       rows.push(`<tr data-key="${esc(r.key)}" data-depth="${depth}"><td class="name">${nameCell(r, st, depth)}</td>${rowCells(r, table.totals.cost_usd > 0 ? (r.cost_usd || 0) * 100 / table.totals.cost_usd : null)}</tr>`);
-      if (st.group === "dir" && U.open.has(r.key) && U.kids.has(r.key)) walk(U.kids.get(r.key), depth + 1);
+      // The "." leaf carries the parent's key and can never have children.
+      if (st.group === "dir" && r.label !== "." && open.has(r.key) && kids.has(r.key)) walk(kids.get(r.key), depth + 1);
     }
   };
   walk(table.rows, 0);
   const t = table.totals;
   $("#u-table").innerHTML = `${head}<tbody>${rows.join("") || `<tr><td colspan="${UCOLS.length}" class="dim" style="text-align:center;padding:28px">所选范围内没有用量</td></tr>`}</tbody>
     <tfoot><tr data-key="total"><td>合计</td>${rowCells(t)}</tr></tfoot>`;
+  if (focused) {
+    const key = ["sort", "expand", "under"].find((k) => k in focused.dataset);
+    if (key) $(`#u-table [data-${key}="${CSS.escape(focused.dataset[key])}"]`)?.focus({ preventScroll: true });
+  }
   $("#u-table-sub").textContent = `${table.rows.length} 行 · 点列头排序${st.group === "dir" ? " · 点目录名下钻" : ""}`;
 }
 async function toggleDir(path) {
-  if (U.open.has(path)) { U.open.delete(path); return renderUsageTable(); }
-  U.open.add(path);
-  if (!U.kids.has(path)) {
-    const { st, w } = U.data;
-    try { U.kids.set(path, (await getJson("/v1/usage", uParams(st, w, { group_by: "dir", under: path, depth: 1 }))).rows); }
-    catch (e) { U.open.delete(path); toast("加载子目录失败：" + e.message, true); }
+  const data = U.data, { st, w, kids, open, pending } = data;
+  if (open.delete(path)) {
+    pending.get(path)?.abort();
+    pending.delete(path);
+    return renderUsageTable();
   }
+  open.add(path);
+  if (kids.has(path)) return renderUsageTable();
+  const ac = new AbortController();
+  pending.set(path, ac);
+  renderUsageTable();
+  try {
+    const r = await getJson("/v1/usage", uParams(st, w, { group_by: "dir", under: path, depth: 1 }), { signal: ac.signal });
+    if (data !== U.data || ac.signal.aborted) return;
+    kids.set(path, r.rows);
+  } catch (e) {
+    if (data !== U.data || ac.signal.aborted) return;
+    open.delete(path);
+    toast("加载子目录失败：" + e.message, true);
+  }
+  pending.delete(path);
   renderUsageTable();
 }
 function exportCsv() {
@@ -5372,7 +5481,7 @@ function exportCsv() {
 viewEnter.usage = loadUsage;
 
 // ---------------------------------------------------------------- search view
-const S = { seq: 0, offset: 0, q: "", f: "" };
+const S = { request: null, offset: 0, timer: null };
 const KIND = { user_message: "用户", assistant_message: "回复", reasoning: "思考", tool_call: "工具调用", tool_result: "工具输出", system: "系统" };
 function snippet(s) {
   return String(s).split("\u0002").map((part, i) => {
@@ -5381,19 +5490,32 @@ function snippet(s) {
     return j < 0 ? `<mark>${esc(part)}</mark>` : `<mark>${esc(part.slice(0, j))}</mark>${esc(part.slice(j + 1))}`;
   }).join("");
 }
+function cancelFts() {
+  clearTimeout(S.timer);
+  S.timer = null;
+  S.request?.abort();
+  S.request = null;
+}
 async function runFts(append = false) {
+  cancelFts();
   const q = $("#s-q").value.trim(), f = $("#s-f").value.trim();
   setp({ sq: q, sf: f });
-  const status = $("#s-status"), box = $("#s-results");
-  if (!q) { box.innerHTML = ""; status.textContent = "输入要找的词：可以是中文、代码片段、报错信息。"; $("#s-more").hidden = true; syncHome(); return; }
-  const mine = ++S.seq;
-  if (!append) S.offset = 0;
+  const status = $("#s-status"), box = $("#s-results"), more = $("#s-more");
   status.className = "status-line";
-  status.textContent = "搜索中…";
+  if (!append) {
+    S.offset = 0;
+    box.replaceChildren();
+    more.hidden = true;
+  }
+  status.textContent = q ? "搜索中…" : "";
+  syncHome();
+  if (!q) return;
+  more.disabled = true;
+  const { signal } = S.request = new AbortController();
   const t0 = performance.now();
   try {
-    const r = await getJson("/v1/search", { q, filter: f, limit: 20, offset: S.offset });
-    if (mine !== S.seq) return;
+    const r = await getJson("/v1/search", { q, filter: f, limit: 20, offset: S.offset }, { signal });
+    if (signal.aborted) return;
     const html = r.results.map((g) => `<article class="sgroup" data-session="${esc(g.session)}">
       <div class="sgroup-h">${tile(g.harness)}<div class="t"><b class="txt">${esc(g.title || g.session)}</b><span class="txt">${esc(g.cwd || g.session)}</span></div><span class="age" title="${esc(stamp(g.updated_at))}">${age(g.updated_at)}</span></div>
       ${g.hits.map((h) => `<button class="hit" data-session="${esc(g.session)}" data-event="${esc(h.event)}"><span class="k kind kd-${esc(h.kind)}">${KIND[h.kind] || esc(h.kind)}</span><span class="snip">${snippet(h.snippet)}</span><span class="ts">${stamp(h.ts)}</span></button>`).join("")}
@@ -5401,9 +5523,7 @@ async function runFts(append = false) {
     if (append) box.insertAdjacentHTML("beforeend", html); else box.innerHTML = html || `<div class="empty" style="height:auto;padding:48px 0"><h3>没有找到</h3><p>换个词，或去掉会话过滤再试。</p></div>`;
     S.offset = r.offset + r.results.length;
     if (!append) rememberSearch(q, f);
-    syncHome();
-    const more = r.total > S.offset;
-    $("#s-more").hidden = !more;
+    more.hidden = r.total <= S.offset || !r.results.length;
     const notes = [];
     notes.push(`${r.scanned_until || r.partial ? "至少 " : ""}${r.total} 个会话命中 · ${(performance.now() - t0).toFixed(0)} ms`);
     if (r.order === "recent") notes.push("含少于 3 个字的词，按时间倒序");
@@ -5411,11 +5531,12 @@ async function runFts(append = false) {
     if (r.partial) notes.push("短词扫描超时，较早的命中可能缺失");
     status.textContent = notes.join(" · ");
   } catch (e) {
-    if (mine !== S.seq) return;
+    if (signal.aborted) return;
     status.className = "status-line bad";
     status.textContent = e.status === 503 ? "全文检索不可用，原因见上方说明。" : `检索失败：${e.message}`;
     if (e.status === 503) refreshFtsIndex();
-    syncHome();
+  } finally {
+    if (!signal.aborted) { more.disabled = false; S.request = null; }
   }
 }
 // Index state comes from /v1/stats `fts`: null = no index (--no-fts, or it failed to open);
@@ -5441,6 +5562,7 @@ function foreignNote(st) {
 }
 function renderFtsIndex(st) {
   HOME.st = st;
+  $("#s-index").classList.toggle("quiet", !!st && !st.indexing && !st.errors && !st.warming && !st.foreign_writers?.length);
   const box = $("#s-index");
   const state = !st ? "off" : st.indexing ? "building" : "ready";
   if (state !== FI.state) FI.samples = [];
@@ -5483,6 +5605,7 @@ async function refreshFtsIndex() {
   } catch (e) {
     if (mine !== FI.seq) return;
     FI.state = "";
+    $("#s-index").classList.remove("quiet");
     $("#s-index").innerHTML = `<div class="notice bad">${icoInfo}<div>读不到守护进程状态：${esc(e.message)}。</div></div>`;
   }
 }
@@ -5502,47 +5625,74 @@ function renderHome() {
   if (home.hidden) return;
   const all = homeSessions();
   const running = all.filter((x) => x.status === "work").sort((a, b) => (workSince(b) || Infinity) - (workSince(a) || Infinity) || (a.key < b.key ? -1 : 1));
-  const rows = (list, work) => `<div class="hrows">${list.map((x) => `<button type="button" class="hrow" data-open="${esc(x.key)}">${tile(x.harness, "sm")}<span class="t"><b class="txt">${esc(label(x))}</b><span class="txt">${esc(x.cwd || x.key)}</span></span><span class="age${work ? " work" : ""}" title="${esc(stamp(work ? (x.status_since > 0 ? x.status_since : x.updated_at) : x.updated_at))}">${work ? "运行 " : ""}${age(work ? (x.status_since > 0 ? x.status_since : x.updated_at) : x.updated_at)}</span></button>`).join("")}</div>`;
-  if (running.length) {
-    $("#h-sessions").innerHTML = `<h2 id="h-sessions-t"><span class="live">正在运行</span><small>${running.length} 个会话</small></h2>${rows(running.slice(0, 8), true)}`;
-  } else {
-    const recent = all.slice().sort((a, b) => b.updated_at - a.updated_at).slice(0, 8);
-    $("#h-sessions").innerHTML = `<h2 id="h-sessions-t">最近会话<small>现在没有在运行的会话</small></h2>${recent.length ? rows(recent, false) : '<p class="hnone">还没有会话。</p>'}`;
+  const work = running.length > 0, panel = $("#h-sessions");
+  const top = (work ? running : all.sort((a,b) => b.updated_at - a.updated_at)).slice(0, 8);
+  const title = work ? `<span class="live">正在运行</span><small>${running.length} 个会话</small>` : "最近会话";
+  const rows = top.map((x) => {
+    const ts = work && x.status_since > 0 ? x.status_since : x.updated_at;
+    return `<button type="button" class="hrow" data-open="${esc(x.key)}">${tile(x.harness, "sm")}
+      <span class="t"><b class="txt">${esc(label(x))}</b><span class="txt">${esc(x.cwd || x.key)}</span></span>
+      <span class="age${work ? " work" : ""}" title="${esc(stamp(ts))}" data-ts="${ts}"></span></button>`;
+  }).join("");
+  if (panel.rows !== rows || panel.heading !== title) {
+    const focus = document.activeElement?.closest("#h-sessions .hrow")?.dataset.open;
+    panel.rows = rows;
+    panel.heading = title;
+    panel.innerHTML = `<h2 id="h-sessions-t">${title}</h2><div class="hrows">${rows || '<p class="hnone">还没有会话。</p>'}</div>`;
+    for (const n of $$(".age", panel)) n.textContent = age(Number(n.dataset.ts));
+    if (focus) $(`[data-open="${CSS.escape(focus)}"]`, panel)?.focus({ preventScroll: true });
   }
   const st = HOME.st, card = $("#h-index");
-  if (!st) card.innerHTML = `<h2 id="h-index-t">全文索引<small>未启用</small></h2><p class="hnone">守护进程以 <code>--no-fts</code> 启动，或索引无法打开（原因见守护进程日志）。去掉 <code>--no-fts</code> 重启守护进程即可开启。</p>`;
-  else {
+  card.hidden = !st;
+  if (st) {
     const { done = 0, total = 0 } = st.progress || {};
     const stats = [[`${done} / ${total}`, "已索引会话"], [fmtBytes(st.bytes || 0), "索引大小"]];
     if (st.build_ms != null) stats.push([st.build_ms < 1000 ? `${st.build_ms} ms` : `${(st.build_ms / 1000).toFixed(1)} s`, "上次建立耗时"]);
     card.innerHTML = `<h2 id="h-index-t">全文索引<small>${st.indexing ? "建立中" : st.errors > 0 ? "有错误" : "已就绪"}</small></h2>
-      <div class="hstats">${stats.map(([v, k]) => `<div><b>${esc(v)}</b><span>${k}</span></div>`).join("")}</div>
-      ${st.indexing ? `<p class="hint">建好之前能搜，但结果可能不全，进度见上方。</p>` : st.errors > 0 && st.last_error ? `<p class="hint">最近一次错误：${esc(st.last_error)}</p>` : st.warming ? '<p class="hint">正在合并预热，个别词第一次搜索可能稍慢。</p>' : ""}`;
+      <div class="hstats">${stats.map(([v, k]) => `<div><b>${esc(v)}</b><span>${k}</span></div>`).join("")}</div>`;
   }
   const rc = recents(), box = $("#h-recent");
+  const key = JSON.stringify(rc);
+  if (box.recentKey === key) return;
+  box.recentKey = key;
   box.hidden = !rc.length;
-  if (rc.length) box.innerHTML = `<h2 id="h-recent-t">最近搜索<button type="button" class="linkbtn" data-clear-recent>清除</button></h2><div class="hchips">${rc.map((r) => `<button type="button" class="chip s-try" data-example="${esc(r.q)}" data-filter="${esc(r.f || "")}">${esc(r.q)}${r.f ? ` · ${esc(r.f)}` : ""}</button>`).join("")}</div><p class="hint">只保存在这个浏览器里。</p>`;
+  if (!rc.length) return box.replaceChildren();
+  const chips = rc.map((r) => {
+    const label = esc(r.f ? `${r.q} · ${r.f}` : r.q);
+    return `<button type="button" class="chip s-try" ${FI.state === "off" ? "disabled" : ""} data-example="${esc(r.q)}" data-filter="${esc(r.f || "")}" title="${label}"><span class="txt">${label}</span></button>`;
+  });
+  box.innerHTML = `<h2 id="h-recent-t">最近搜索<button type="button" class="linkbtn" data-clear-recent>清除</button></h2><div class="hchips">${chips.join("")}</div><p class="hint">只保存在这个浏览器里。</p>`;
 }
-// Show the empty state whenever no result groups are on screen.
-function syncHome() {
-  const empty = !$("#s-results .sgroup");
-  const was = $("#s-home").hidden;
-  $("#s-home").hidden = !empty;
-  if (empty) {
-    if (filtered() && !HOME.list) getJson("/v1/sessions", { limit: 60 }).then((l) => { HOME.list = l; renderHome(); }).catch(() => {});
-    renderHome();
+async function refreshHome() {
+  if (view !== "search" || $("#s-home").hidden || document.hidden || HOME.loading) return;
+  if (filtered()) {
+    HOME.loading = true;
+    try { HOME.list = await getJson("/v1/sessions", { limit: 60 }); }
+    catch { return; }
+    finally { HOME.loading = false; }
   }
-  if (empty && was) setTimeout(() => $("#s-home").hidden || renderHome(), 0);
+  renderHome();
 }
-setInterval(() => { if (view === "search") { if (filtered()) getJson("/v1/sessions", { limit: 60 }).then((l) => { HOME.list = l; renderHome(); }).catch(() => {}); else renderHome(); } }, 3000);
-let ftsTimer = null;
-const queueFts = () => { clearTimeout(ftsTimer); ftsTimer = setTimeout(() => runFts(), 300); };
+function syncHome() {
+  $("#s-home").hidden = !!$("#s-q").value.trim();
+  if (!$("#s-home").hidden) refreshHome();
+}
+setInterval(refreshHome, 3000);
+function queueFts() {
+  cancelFts();
+  $("#s-more").hidden = true;
+  if (!$("#s-q").value.trim()) return runFts();
+  setp({ sq: $("#s-q").value.trim(), sf: $("#s-f").value.trim() });
+  S.timer = setTimeout(() => runFts(), 300);
+}
 viewEnter.search = () => {
   const q = getp("sq"), f = getp("sf");
   refreshFtsIndex();
-  HOME.list = null;
-  syncHome();
-  if ($("#s-q").value !== q || $("#s-f").value !== f || !$("#s-results").childElementCount) { $("#s-q").value = q; $("#s-f").value = f; runFts(); }
+  if ($("#s-q").value !== q || $("#s-f").value !== f || !$("#s-results").childElementCount) {
+    $("#s-q").value = q;
+    $("#s-f").value = f;
+    runFts();
+  } else syncHome();
 };
 
 // ---------------------------------------------------------------- manage view
@@ -6672,14 +6822,14 @@ document.addEventListener("click", (e) => {
   if (so) {
     const st = uState(), k = so.dataset.sort;
     setp({ sort: k, asc: st.sort === k ? !st.asc : k === "label" });
-    U.data.st = uState();
+    syncUsageDisplay(U.data.st);
     return renderUsageTable();
   }
   const ex = t.closest("#u-table [data-expand]");
   if (ex) return toggleDir(ex.dataset.expand);
   const un = t.closest("#v-usage [data-under]");
   if (un) { setp({ under: un.dataset.under || null }, true); return loadUsage(); }
-  if (t.closest("#u-unpriced-btn")) { setp({ unpriced: !uState().unpriced }); U.data.st = uState(); return renderKpis(U.data.kpi.totals, U.data.kpi.rows, U.data.st); }
+  if (t.closest("#u-unpriced-btn")) { setp({ unpriced: !uState().unpriced }); syncUsageDisplay(U.data.st); return renderKpis(U.data.kpi.totals, U.data.kpi.rows, U.data.st); }
   if (t.closest("#u-csv")) return exportCsv();
   // search
   const hit = t.closest(".hit[data-event]");
@@ -6754,13 +6904,12 @@ $("#chat-input").addEventListener("keydown", (e) => {
   }
 });
 $("#composer-send").addEventListener("click", sendChatMessage);
-$("#s-form").addEventListener("submit", (e) => { e.preventDefault(); clearTimeout(ftsTimer); runFts(); });
+$("#s-form").addEventListener("submit", (e) => { e.preventDefault(); runFts(); });
 $("#v-search").addEventListener("click", (e) => {
   const c = e.target.closest("[data-example]");
   if (c) {
     $("#s-q").value = c.dataset.example;
     if (c.dataset.filter !== undefined) $("#s-f").value = c.dataset.filter;
-    clearTimeout(ftsTimer);
     return runFts();
   }
   const o = e.target.closest("[data-open]");
@@ -6838,10 +6987,9 @@ document.addEventListener("keydown", (e) => {
   }
   if (typing) {
     if (e.key === "Escape") e.target.blur();
-    if (e.key === "Enter" && e.target.id === "q" && shown.length) {
+    if (e.key === "Enter" && e.target.id === "q" && !e.isComposing) {
       e.preventDefault();
-      e.target.blur();
-      select(shown[0]);
+      openFirst(e.target);
     }
     return;
   }
@@ -6871,6 +7019,7 @@ document.addEventListener("keydown", (e) => {
 });
 window.addEventListener("popstate", () => {
   $("#q").value = getp("q");
+  if (appliedQuery !== getp("q")) queueSearch(0);
   showView(getp("view"));
   if (view === "sessions" && getp("select") && getp("select") !== selected) select(getp("select"), false, getp("at") || null);
 });
@@ -6886,7 +7035,10 @@ window.addEventListener("resize", () => {
 window.addEventListener("scroll", (e) => { if (e.target.closest?.("#menu")) return; closeMenu(); hideTip(); placePop(); }, true);
 
 setInterval(() => {
-  document.querySelectorAll(".age[data-ts]").forEach((n) => (n.textContent = age(Number(n.dataset.ts))));
+  for (const n of document.querySelectorAll(".age[data-ts]")) {
+    const text = age(Number(n.dataset.ts));
+    if (n.textContent !== text) n.textContent = text;
+  }
   const last5 = perSecond.slice(-5).reduce((a, b) => a + b, 0);
   $("#m-rate").textContent = (last5 / 5).toFixed(1);
   const max = Math.max(1, ...perSecond);

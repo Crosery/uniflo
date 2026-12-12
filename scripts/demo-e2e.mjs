@@ -1819,6 +1819,11 @@ const api = `http://127.0.0.1:${PORT}`;
 const roApi = `http://127.0.0.1:${RO_PORT}`;
 const noFtsApi = `http://127.0.0.1:${NOFTS_PORT}`;
 
+async function runContinuity() {
+  const { checkContinuity } = await import("./console-continuity.mjs");
+  await checkContinuity({ cdp, report, load, waitFor, shot, viewport, demo: `${api}/demo?token=${TOKEN}`, word: SEARCH_WORD });
+}
+
 async function main() {
 daemon = start(BIN, ["daemon", "--bind", `127.0.0.1:${PORT}`, "--no-cache", "--no-price-sync", "--token", TOKEN], { UNIFLO_HOME: home, UNIFLO_TRASH_DIR: trash, UNIFLO_NO_TERM_PROBE: "1" });
 start(BIN, ["daemon", "--bind", `127.0.0.1:${RO_PORT}`, "--no-cache", "--no-price-sync", "--read-only", "--token", TOKEN], { UNIFLO_HOME: roHome, UNIFLO_NO_TERM_PROBE: "1" });
@@ -1856,7 +1861,7 @@ try {
     for (const transport of ["sse", "ws", "ndjson"]) await runTransport(transport);
     await runCrossOrigin();
   }
-  for (const step of [runHistoryBoundary, runHistoryTop, runIdentity, runIcons, runUsage, runUsageControls, runTree, runUpgrade, runDetail, runTraj, runFts, runSearchHelp, runInsights, runNotify, runVisual, runDesign, runApi, runChatComposer, runManage, runReadOnly, runRedact]) {
+  for (const step of [runHistoryBoundary, runHistoryTop, runIdentity, runIcons, runUsage, runUsageControls, runTree, runUpgrade, runDetail, runTraj, runFts, runSearchHelp, runInsights, runNotify, runVisual, runDesign, runApi, runChatComposer, runManage, runReadOnly, runRedact, runContinuity]) {
     if (only.length && !only.includes(step.name)) continue;
     try { await step(); } catch (e) { report(`${step.name}`, false, String(e.message || e)); }
   }
