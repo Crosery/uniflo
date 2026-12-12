@@ -306,6 +306,8 @@ pub fn report(index: &UsageIndex, sessions: &[&Session], q: &Query, p: &Loaded, 
                         (s.key.as_str().into(), s.title.as_deref().or(s.preview.as_deref()).unwrap_or(&s.key).into())
                     }
                     _ => match s.cwd.as_deref() {
+                        // No common drive (e.g. C: and D:) has no directory base.
+                        Some(_) if q.group_by == GroupBy::Dir && dir_base.is_none() => ("".into(), "(no cwd)".into()),
                         None => ("".into(), "(no cwd)".into()),
                         Some(c) if q.group_by == GroupBy::Project => {
                             let root = project_of(c);

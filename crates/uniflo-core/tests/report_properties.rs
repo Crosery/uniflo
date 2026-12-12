@@ -458,3 +458,23 @@ fn ledger_totals_add_assign_preserves_every_counter() {
     );
     assert_eq!(total.cost, 111.75);
 }
+
+#[test]
+fn directories_without_a_common_drive_keep_the_unrooted_bucket() {
+    let price = Pricing::new(None).current();
+    let mut source = SourceLedger::queued(0, "test".into());
+    let sessions = [session(0, "test", Some(r"C:\demo".into())), session(1, "test", Some(r"D:\demo".into()))];
+    for s in &sessions {
+        let mut l = Ledger::priced(1);
+        l.apply(&prompt(s, "one".into(), BASE, false), &mut Names::default(), &price);
+        source.ledgers.insert(s.key.clone(), l);
+    }
+    let mut index = UsageIndex::default();
+    index.put_source("source".into(), source);
+    let q = Query { group_by: GroupBy::Dir, ..Default::default() };
+    let got = report(&index, &[&sessions[0], &sessions[1]], &q, &price, BASE);
+    assert!(got.under.is_none());
+    assert_eq!(got.rows.len(), 1);
+    let row = &got.rows[0];
+    assert_eq!((row.key.as_str(), row.label.as_str(), row.sessions, row.prompts), ("", "(no cwd)", 2, 2));
+}
