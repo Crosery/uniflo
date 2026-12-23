@@ -243,7 +243,7 @@ impl Engine {
             self.bump_membership();
             self.bump_state();
         }
-        self.dirty.store(true, Ordering::Relaxed);
+        self.mark_dirty();
         let keys: Vec<String> = r.archives.iter().map(|(k, _)| k.clone()).collect();
         self.republish(&keys);
         r
@@ -276,7 +276,7 @@ impl Engine {
             self.bump_membership();
             self.bump_state();
         }
-        self.dirty.store(true, Ordering::Relaxed);
+        self.mark_dirty();
         let keys: Vec<String> = r.archives.into_iter().map(|(k, _)| k).collect();
         self.republish(&keys);
     }

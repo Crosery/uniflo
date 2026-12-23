@@ -523,6 +523,20 @@ impl LineDecoder for Antigravity {
         4
     }
 
+    fn discover(&self) -> Option<Vec<PathBuf>> {
+        let mut out = Vec::new();
+        for root in &self.roots {
+            let Ok(rd) = std::fs::read_dir(root) else { continue };
+            for entry in rd.flatten() {
+                let transcript = entry.path().join(".system_generated/logs/transcript.jsonl");
+                if transcript.is_file() {
+                    out.push(transcript);
+                }
+            }
+        }
+        Some(out)
+    }
+
     fn carry_across_gap(head: &Self::State) -> Self::State {
         Links { last_model_step: head.last_model_step, ..Default::default() }
     }

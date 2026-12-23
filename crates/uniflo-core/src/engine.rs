@@ -45,6 +45,8 @@ pub struct EngineOptions {
     pub hot_poll: Duration,
     pub live_poll: Duration,
     pub rescan: Duration,
+    /// Periodic index cache persistence interval in [`Engine::run`].
+    pub save_interval: Duration,
     pub threads: usize,
     /// Periodic crates.io update check (daemon opt-in); `None` disables it.
     pub update_check: Option<Duration>,
@@ -66,6 +68,7 @@ impl Default for EngineOptions {
             hot_poll: Duration::from_millis(200),
             live_poll: Duration::from_secs(1),
             rescan: Duration::from_secs(30),
+            save_interval: Duration::from_secs(30),
             threads: std::thread::available_parallelism().map_or(4, |n| n.get()),
             update_check: None,
             usage: true,
@@ -419,15 +422,144 @@ enum Pending {
     Removed(String),
 }
 
+enum ReadOutcome {
+    Gone,
+    Skip,
+    Applied(usize, ReadOutput),
+    Error(String, bool),
+}
+
 enum Msg {
     Changed(PathBuf),
     Live(usize),
     /// Result of a live probe, applied on the loop so writes stay single-threaded.
     Probed(usize, Vec<LiveSession>),
     Rescan,
+    /// Result of a background rescan, applied on the loop without blocking live events.
+    RescanDone {
+        changed: Vec<PathBuf>,
+        gone: Vec<PathBuf>,
+    },
+    /// Result of a background single-source read, applied on the loop.
+    ReadDone {
+        src: PathBuf,
+        high_priority: bool,
+        outcome: ReadOutcome,
+    },
     UpdateTick,
     /// Result of the crates.io fetch (blocking curl), applied on the loop.
     UpdateApplied(crate::update::UpdateInfo),
+}
+
+/// Clears an [`AtomicBool`] flag when dropped so panics or task cancellations never strand coalescing guards.
+struct FlagGuard(Arc<Engine>, fn(&Engine) -> &AtomicBool);
+
+impl Drop for FlagGuard {
+    fn drop(&mut self) {
+        (self.1)(&self.0).store(false, Ordering::Release);
+    }
+}
+
+/// Single-threaded priority scheduler inside [`Engine::run`]:
+/// - guarantees at most ONE in-flight background read per source path (strict cursor ordering);
+/// - reserves dedicated concurrency slots for live watcher / hot-poll events so background
+///   rescans or slow adapters can never head-of-line block live SSE emission.
+struct ReadScheduler {
+    max_total: usize,
+    max_bg: usize,
+    in_flight: HashSet<PathBuf>,
+    bg_in_flight: usize,
+    high_q: VecDeque<PathBuf>,
+    high_set: HashSet<PathBuf>,
+    bg_q: VecDeque<PathBuf>,
+    bg_set: HashSet<PathBuf>,
+    recheck_high: HashSet<PathBuf>,
+    recheck_bg: HashSet<PathBuf>,
+}
+
+impl ReadScheduler {
+    fn new(threads: usize) -> Self {
+        let max_total = threads.clamp(4, 12);
+        let reserved_high = 2;
+        Self {
+            max_total,
+            max_bg: max_total.saturating_sub(reserved_high).max(1),
+            in_flight: HashSet::new(),
+            bg_in_flight: 0,
+            high_q: VecDeque::new(),
+            high_set: HashSet::new(),
+            bg_q: VecDeque::new(),
+            bg_set: HashSet::new(),
+            recheck_high: HashSet::new(),
+            recheck_bg: HashSet::new(),
+        }
+    }
+
+    fn enqueue_high(&mut self, p: PathBuf) {
+        if self.in_flight.contains(&p) {
+            self.recheck_high.insert(p);
+            return;
+        }
+        self.bg_set.remove(&p);
+        if self.high_set.insert(p.clone()) {
+            self.high_q.push_back(p);
+        }
+    }
+
+    fn enqueue_bg(&mut self, p: PathBuf) {
+        if self.in_flight.contains(&p) {
+            self.recheck_bg.insert(p);
+            return;
+        }
+        if !self.high_set.contains(&p) && self.bg_set.insert(p.clone()) {
+            self.bg_q.push_back(p);
+        }
+    }
+
+    fn finish(&mut self, src: &Path, high_priority: bool) {
+        self.in_flight.remove(src);
+        if !high_priority {
+            self.bg_in_flight = self.bg_in_flight.saturating_sub(1);
+        }
+        if self.recheck_high.remove(src) {
+            self.recheck_bg.remove(src);
+            self.enqueue_high(src.to_path_buf());
+        } else if self.recheck_bg.remove(src) {
+            self.enqueue_bg(src.to_path_buf());
+        }
+    }
+
+    fn is_live_or_active(&self, p: &Path) -> bool {
+        self.in_flight.contains(p) || self.high_set.contains(p) || self.recheck_high.contains(p)
+    }
+
+    fn pump(&mut self, engine: &Arc<Engine>, tx: &mpsc::UnboundedSender<Msg>) {
+        while self.in_flight.len() < self.max_total {
+            let Some(p) = self.high_q.pop_front() else { break };
+            if !self.high_set.remove(&p) {
+                continue;
+            }
+            if self.in_flight.contains(&p) {
+                self.recheck_high.insert(p);
+                continue;
+            }
+            self.in_flight.insert(p.clone());
+            engine.spawn_read(p, true, tx.clone());
+        }
+        while self.in_flight.len() < self.max_total && self.bg_in_flight < self.max_bg {
+            let Some(p) = self.bg_q.pop_front() else { break };
+            if !self.bg_set.remove(&p) {
+                continue;
+            }
+            if self.in_flight.contains(&p) {
+                self.recheck_bg.insert(p);
+                continue;
+            }
+            self.in_flight.insert(p.clone());
+            self.bg_in_flight += 1;
+            engine.spawn_read(p, false, tx.clone());
+        }
+    }
 }
 
 pub struct Engine {
@@ -447,6 +579,8 @@ pub struct Engine {
     snapshot: RwLock<Arc<SessionSnapshot>>,
     /// Coalesces concurrent readers rebuilding `snapshot` after a state bump.
     snapshot_build: Mutex<()>,
+    /// Coalesces concurrent async readers offloading stale snapshot rebuilds to `spawn_blocking`.
+    snapshot_async_build: tokio::sync::Mutex<()>,
     /// Cached adapter root paths (`is_dir()` results) so `/v1/harnesses` avoids per-request FS stats.
     roots_cache: RwLock<(Option<Instant>, Vec<Vec<String>>)>,
     /// Coalesces concurrent callers refreshing `roots_cache` when `ROOTS_TTL` expires.
@@ -457,7 +591,19 @@ pub struct Engine {
     tx: broadcast::Sender<Arc<Envelope>>,
     replay: Mutex<VecDeque<Arc<Envelope>>>,
     stats: Mutex<Stats>,
-    dirty: AtomicBool,
+    /// Monotonic counter incremented on every cache-persisted mutation; compared against `saved_gen`.
+    dirty_gen: AtomicU64,
+    saved_gen: AtomicU64,
+    /// Serializes cache persistence across background ticks and explicit `save_cache()` calls.
+    save_lock: Mutex<()>,
+    /// One in-flight background cache save task.
+    saving: AtomicBool,
+    /// One in-flight background full-tree rescan task.
+    rescanning: AtomicBool,
+    /// Whether another rescan was requested while one was already running.
+    rescan_again: AtomicBool,
+    /// One in-flight background hot-source stat pass.
+    hot_polling: AtomicBool,
     /// One in-flight live probe per adapter (probes may shell out to `ps`/`lsof`).
     probing: Vec<AtomicBool>,
     /// One in-flight crates.io fetch.
@@ -502,6 +648,7 @@ impl Engine {
             working_count: AtomicUsize::new(0),
             snapshot: RwLock::new(empty_snap),
             snapshot_build: Mutex::new(()),
+            snapshot_async_build: tokio::sync::Mutex::new(()),
             roots_cache: RwLock::new((None, Vec::new())),
             roots_refresh: Mutex::new(()),
             update_info: RwLock::new(None),
@@ -509,7 +656,13 @@ impl Engine {
             tx,
             replay: Mutex::new(VecDeque::new()),
             stats: Mutex::new(Stats::default()),
-            dirty: AtomicBool::new(false),
+            dirty_gen: AtomicU64::new(0),
+            saved_gen: AtomicU64::new(0),
+            save_lock: Mutex::new(()),
+            saving: AtomicBool::new(false),
+            rescanning: AtomicBool::new(false),
+            rescan_again: AtomicBool::new(false),
+            hot_polling: AtomicBool::new(false),
             updating: AtomicBool::new(false),
             started: now_ms(),
             pricing,
@@ -531,6 +684,14 @@ impl Engine {
 
     pub(super) fn bump_membership(&self) {
         self.membership_gen.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn mark_dirty(&self) {
+        self.dirty_gen.fetch_add(1, Ordering::Release);
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.dirty_gen.load(Ordering::Acquire) > self.saved_gen.load(Ordering::Acquire)
     }
 
     fn sync_counts(&self, st: &State) {
@@ -595,13 +756,37 @@ impl Engine {
         snap
     }
 
+    /// Async counterpart to [`Engine::sessions_snapshot`]: returns immediately (~20 ns) when
+    /// fresh, and coalesces stale rebuilds onto a single `spawn_blocking` task so Tokio
+    /// executor threads never block hashing/sorting thousands of sessions.
+    pub async fn sessions_snapshot_async(self: &Arc<Self>) -> Arc<SessionSnapshot> {
+        let want = self.state_gen.load(Ordering::Acquire);
+        {
+            let cur = self.snapshot.read().unwrap();
+            if cur.generation >= want {
+                return cur.clone();
+            }
+        }
+        let _guard = self.snapshot_async_build.lock().await;
+        let want = self.state_gen.load(Ordering::Acquire);
+        {
+            let cur = self.snapshot.read().unwrap();
+            if cur.generation >= want {
+                return cur.clone();
+            }
+        }
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || me.sessions_snapshot()).await.unwrap_or_else(|_| self.sessions_snapshot())
+    }
+
     fn build_snapshot(&self) -> Arc<SessionSnapshot> {
-        let (generation, mut sorted, by_key, working, sources, by_adapter) = {
+        // Hold `state.read()` ONLY long enough to copy lightweight Arc pointer pairs and counts;
+        // HashMap hashing (`by_key`) and O(N log N) sorting run completely lock-free afterwards.
+        let (generation, pairs, working, sources, by_adapter) = {
             let st = self.state.read().unwrap();
             let generation = self.state_gen.load(Ordering::Acquire);
             let n = st.sessions.len();
-            let mut sorted = Vec::with_capacity(n);
-            let mut by_key = HashMap::with_capacity(n);
+            let mut pairs = Vec::with_capacity(n);
             let mut working = 0usize;
             let mut by_adapter = vec![(0usize, 0usize); self.adapters.len()];
             for e in st.sessions.values() {
@@ -611,13 +796,18 @@ impl Engine {
                     slot.0 += 1;
                     slot.1 += is_work;
                 }
-                sorted.push(e.session.clone());
-                by_key.insert(e.key_arc.clone(), e.session.clone());
+                pairs.push((e.key_arc.clone(), e.session.clone()));
             }
-            (generation, sorted, by_key, working, st.sources.len(), by_adapter)
+            (generation, pairs, working, st.sources.len(), by_adapter)
         };
-        // Sort after releasing `state.read()` so writers never wait on sorting.
-        sorted.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.key.cmp(&b.key)));
+        let n = pairs.len();
+        let mut sorted = Vec::with_capacity(n);
+        let mut by_key = HashMap::with_capacity(n);
+        for (key, session) in pairs {
+            sorted.push(session.clone());
+            by_key.insert(key, session);
+        }
+        sorted.sort_unstable_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.key.cmp(&b.key)));
         Arc::new(SessionSnapshot { generation, sorted, by_key, working, sources, by_adapter })
     }
 
@@ -659,6 +849,12 @@ impl Engine {
             u.source(&src).is_some_and(|s| s.phase == crate::usage::Phase::Ready)
         };
         Some((rev, u64::from(ready), self.pricing.generation()))
+    }
+
+    /// Per-session transcript cache version. Any transcript/meta mutation bumps `rev`, while
+    /// unrelated sessions leave this tag stable so hot event pages remain reusable.
+    pub fn session_events_tag(&self, key: &str) -> Option<(u64, u64, u64)> {
+        self.state.read().unwrap().sessions.get(key).map(|e| (e.rev, 0, 0))
     }
 
     /// Per-session cache version `(entry_rev, kids_rev_sum, pricing_gen)` for `/v1/sessions/{key}/trajectory`.
@@ -804,6 +1000,28 @@ impl Engine {
     pub fn harnesses(&self) -> Vec<Harness> {
         let snap = self.sessions_snapshot();
         let roots = self.cached_roots();
+        self.build_harnesses(&snap, &roots)
+    }
+
+    /// Async counterpart to [`Engine::harnesses`] that avoids blocking Tokio workers when
+    /// either the session snapshot or adapter root cache needs refreshing.
+    pub async fn harnesses_async(self: &Arc<Self>) -> Vec<Harness> {
+        let snap = self.sessions_snapshot_async().await;
+        let cached = {
+            let g = self.roots_cache.read().unwrap();
+            (g.0.is_some_and(|t| t.elapsed() < ROOTS_TTL) && g.1.len() == self.adapters.len()).then(|| g.1.clone())
+        };
+        let roots = match cached {
+            Some(r) => r,
+            None => {
+                let me = self.clone();
+                tokio::task::spawn_blocking(move || me.cached_roots()).await.unwrap_or_else(|_| self.cached_roots())
+            }
+        };
+        self.build_harnesses(&snap, &roots)
+    }
+
+    fn build_harnesses(&self, snap: &SessionSnapshot, roots: &[Vec<String>]) -> Vec<Harness> {
         self.adapters
             .iter()
             .enumerate()
@@ -973,7 +1191,7 @@ impl Engine {
                 pending.extend(st.sessions.get(&k).map(|e| Pending::Session((*e.session).clone())));
             }
         }
-        self.dirty.store(true, Ordering::Relaxed);
+        self.mark_dirty();
         self.sync_counts(st);
         if membership_changed {
             self.bump_membership();
@@ -986,7 +1204,7 @@ impl Engine {
 
     fn remove_source(&self, st: &mut State, src: &Path) -> Vec<Pending> {
         let Some(s) = st.sources.remove(src) else { return Vec::new() };
-        self.dirty.store(true, Ordering::Relaxed);
+        self.mark_dirty();
         self.usage_gone(src);
         let mut out = Vec::new();
         let gone: Vec<String> =
@@ -1213,7 +1431,7 @@ impl Engine {
             s.indexed_files = report.files;
             s.restored_from_cache = report.restored;
         }
-        self.dirty.store(true, Ordering::Relaxed);
+        self.mark_dirty();
         report
     }
 
@@ -1255,11 +1473,14 @@ impl Engine {
 
     pub fn save_cache(&self) -> Result<()> {
         let Some(path) = &self.opts.cache_path else { return Ok(()) };
-        // Hold `state.read()` only long enough to copy lightweight Arc pointers & cursors;
-        // deep cloning and JSON serialization run completely lock-free afterwards.
-        let raw = {
+        let _save_guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Hold `state.read()` only long enough to copy lightweight Arc pointers, cursors, and
+        // the dirty generation; deep cloning and JSON serialization run completely lock-free afterwards.
+        let (target_gen, raw) = {
             let st = self.state.read().unwrap();
-            st.sources
+            let target_gen = self.dirty_gen.load(Ordering::Acquire);
+            let raw = st
+                .sources
                 .iter()
                 .map(|(p, s)| {
                     let sessions: Vec<_> = s
@@ -1270,7 +1491,8 @@ impl Engine {
                         .collect();
                     (s.adapter, p.clone(), s.cursor.clone(), sessions)
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (target_gen, raw)
         };
         let sources = raw
             .into_iter()
@@ -1290,7 +1512,7 @@ impl Engine {
             .collect();
         let file = CacheFile { tag: self.tag.clone(), sources };
         cache::save(path, &file)?;
-        self.dirty.store(false, Ordering::Relaxed);
+        self.saved_gen.fetch_max(target_gen, Ordering::Release);
         Ok(())
     }
 
@@ -1298,9 +1520,13 @@ impl Engine {
 
     /// Run forever: filesystem watch + hot polling + live probes + staleness ticks.
     /// Call [`Engine::index`] first.
+    ///
+    /// Every disk/network/serialization pass (`rescan`, `save_cache`, `hot_sources`, `live`,
+    /// `read`) executes in a coalesced background task and sends lightweight results back into
+    /// this loop so live watcher events are never head-of-line blocked.
     pub async fn run(self: Arc<Self>) -> Result<()> {
-        // What the initial index read and parsed is garbage now.
-        let _ = tokio::task::spawn_blocking(crate::util::trim_heap).await;
+        // What the initial index read and parsed is garbage now (off the hot path).
+        tokio::task::spawn_blocking(crate::util::trim_heap);
         let mut trimmed = Instant::now();
         let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
         let _watcher = self.start_watcher(tx.clone());
@@ -1327,62 +1553,90 @@ impl Engine {
         }
         let mut hot = tokio::time::interval(self.opts.hot_poll);
         let mut tick = tokio::time::interval(Duration::from_secs(1));
-        let mut save = tokio::time::interval(Duration::from_secs(30));
+        let mut save = tokio::time::interval(self.opts.save_interval);
         hot.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        save.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut sched = ReadScheduler::new(self.opts.threads);
 
         loop {
             tokio::select! {
                 Some(msg) = rx.recv() => {
-                    let mut changed: Vec<PathBuf> = Vec::new();
-                    let mut seen = HashSet::new();
                     let mut live: HashSet<usize> = HashSet::new();
                     let mut probed: Vec<(usize, Vec<LiveSession>)> = Vec::new();
                     let mut rescan = false;
                     let mut update = false;
-                    let mut push = |m: Msg| match m {
-                        Msg::Changed(p) => { if seen.insert(p.clone()) { changed.push(p) } }
+                    let mut done_reads: Vec<(PathBuf, bool, ReadOutcome)> = Vec::new();
+                    let mut rescan_results: Vec<(Vec<PathBuf>, Vec<PathBuf>)> = Vec::new();
+                    let mut handle = |m: Msg| match m {
+                        Msg::Changed(p) => sched.enqueue_high(p),
                         Msg::Live(i) => { live.insert(i); }
                         Msg::Probed(i, list) => probed.push((i, list)),
                         Msg::Rescan => rescan = true,
+                        Msg::RescanDone { changed, gone } => rescan_results.push((changed, gone)),
+                        Msg::ReadDone { src, high_priority, outcome } => {
+                            done_reads.push((src, high_priority, outcome));
+                        }
                         Msg::UpdateTick => update = true,
                         Msg::UpdateApplied(info) => self.set_update(info),
                     };
-                    push(msg);
-                    while let Ok(m) = rx.try_recv() { push(m) }
-                    if rescan {
-                        for p in self.clone().rescan().await {
-                            if seen.insert(p.clone()) { changed.push(p) }
+                    handle(msg);
+                    while let Ok(m) = rx.try_recv() { handle(m); }
+
+                    for (src, high_priority, outcome) in done_reads {
+                        self.apply_read_outcome(&src, outcome);
+                        sched.finish(&src, high_priority);
+                    }
+                    for (changed, gone) in rescan_results {
+                        let removable: Vec<PathBuf> =
+                            gone.into_iter().filter(|p| !sched.is_live_or_active(p)).collect();
+                        if !removable.is_empty() {
+                            let pending = {
+                                let mut st = self.state.write().unwrap();
+                                removable.iter().flat_map(|p| self.remove_source(&mut st, p)).collect()
+                            };
+                            self.publish(pending);
+                        }
+                        for p in changed {
+                            sched.enqueue_bg(p);
                         }
                     }
-                    for p in changed { self.clone().process(p).await; }
+                    // Dispatch high-priority watcher/hot-poll reads immediately, then background reads.
+                    sched.pump(&self, &tx);
+
                     for (i, list) in probed {
                         let p = self.apply_live(i, list, now_ms());
                         self.publish(p);
                     }
+                    if rescan { self.spawn_rescan(tx.clone()); }
                     for i in live { self.spawn_probe(i, tx.clone()); }
                     if update { self.spawn_update_check(tx.clone()); }
                 }
                 _ = hot.tick() => {
-                    for p in self.clone().hot_sources().await { self.clone().process(p).await; }
+                    self.spawn_hot_poll(tx.clone());
                 }
                 _ = tick.tick() => {
                     let p = self.tick(now_ms());
                     self.publish(p);
                 }
                 _ = save.tick() => {
-                    if self.dirty.load(Ordering::Relaxed) {
+                    if self.is_dirty() && !self.saving.swap(true, Ordering::AcqRel) {
                         let me = self.clone();
                         let trim = trimmed.elapsed() >= TRIM_EVERY;
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = me.save_cache();
-                            if trim {
-                                crate::util::trim_heap();
-                            }
-                        })
-                        .await;
                         if trim {
                             trimmed = Instant::now();
                         }
+                        tokio::spawn(async move {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _guard = FlagGuard(me.clone(), |e| &e.saving);
+                                let _ = me.save_cache();
+                                if trim {
+                                    crate::util::trim_heap();
+                                }
+                            })
+                            .await;
+                        });
                     }
                 }
             }
@@ -1434,37 +1688,73 @@ impl Engine {
         }
     }
 
-    /// The hot sources (see [`Engine::tick`]) that moved past their cursor.
-    /// Copies cursors under a brief read lock, then runs `changed()` stat checks off the async loop.
-    async fn hot_sources(self: Arc<Self>) -> Vec<PathBuf> {
+    /// Check hot sources off the loop; changed paths arrive back as [`Msg::Changed`].
+    fn spawn_hot_poll(self: &Arc<Self>, tx: mpsc::UnboundedSender<Msg>) {
+        if self.hot_polling.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let hot = self.hot.lock().unwrap().clone();
         if hot.is_empty() {
-            return Vec::new();
+            self.hot_polling.store(false, Ordering::Release);
+            return;
         }
         let check: Vec<(PathBuf, usize, Cursor)> = {
             let st = self.state.read().unwrap();
             hot.into_iter().filter_map(|p| st.sources.get(&p).map(|s| (p, s.adapter, s.cursor.clone()))).collect()
         };
         if check.is_empty() {
-            return Vec::new();
+            self.hot_polling.store(false, Ordering::Release);
+            return;
         }
-        tokio::task::spawn_blocking(move || {
-            check.into_iter().filter(|(p, a, c)| self.adapters[*a].changed(p, c)).map(|(p, _, _)| p).collect()
-        })
-        .await
-        .unwrap_or_default()
+        let me = self.clone();
+        tokio::spawn(async move {
+            let changed = tokio::task::spawn_blocking(move || {
+                let _guard = FlagGuard(me.clone(), |e| &e.hot_polling);
+                check
+                    .into_iter()
+                    .filter(|(p, a, c)| me.adapters[*a].changed(p, c))
+                    .map(|(p, _, _)| p)
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            for p in changed {
+                let _ = tx.send(Msg::Changed(p));
+            }
+        });
     }
 
-    async fn rescan(self: Arc<Self>) -> Vec<PathBuf> {
+    /// Run a full-tree discovery + stat pass off the loop; results come back as [`Msg::RescanDone`].
+    fn spawn_rescan(self: &Arc<Self>, tx: mpsc::UnboundedSender<Msg>) {
+        if self.rescanning.swap(true, Ordering::AcqRel) {
+            self.rescan_again.store(true, Ordering::Release);
+            return;
+        }
         let me = self.clone();
-        let found = tokio::task::spawn_blocking(move || {
-            me.refresh_roots_cache();
-            me.adapters.iter().flat_map(|a| a.discover()).collect::<HashSet<PathBuf>>()
-        })
-        .await
-        .unwrap_or_default();
+        let me_after = self.clone();
+        tokio::spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let _guard = FlagGuard(me.clone(), |e| &e.rescanning);
+                me.rescan_blocking()
+            })
+            .await;
+            if let Ok((changed, gone)) = res {
+                let _ = tx.send(Msg::RescanDone { changed, gone });
+            }
+            if me_after.rescan_again.swap(false, Ordering::AcqRel) && !tx.is_closed() {
+                let _ = tx.send(Msg::Rescan);
+            }
+        });
+    }
+
+    fn rescan_blocking(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        self.refresh_roots_cache();
+        let found: HashSet<PathBuf> = std::thread::scope(|s| {
+            let hs: Vec<_> = self.adapters.iter().map(|a| s.spawn(move || a.discover())).collect();
+            hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        });
         // Snapshot source metadata under a brief read lock, then run all filesystem stat checks
-        // in `spawn_blocking` so `state.read()` is never held across disk I/O.
+        // completely lock-free across worker threads.
         let (unseen, known, missing) = {
             let st = self.state.read().unwrap();
             let mut unseen = Vec::new();
@@ -1478,79 +1768,111 @@ impl Engine {
             let missing: Vec<PathBuf> = st.sources.keys().filter(|p| !found.contains(*p)).cloned().collect();
             (unseen, known, missing)
         };
-        let me = self.clone();
-        let (mut new, gone) = tokio::task::spawn_blocking(move || {
-            let changed: Vec<PathBuf> =
-                known.into_iter().filter(|(p, a, c)| me.adapters[*a].changed(p, c)).map(|(p, _, _)| p).collect();
-            let gone: Vec<PathBuf> = missing.into_iter().filter(|p| !p.exists()).collect();
-            (changed, gone)
-        })
-        .await
-        .unwrap_or_default();
-        new.extend(unseen);
-        if !gone.is_empty() {
-            let mut st = self.state.write().unwrap();
-            let pending: Vec<Pending> = gone.iter().flat_map(|p| self.remove_source(&mut st, p)).collect();
-            drop(st);
-            self.publish(pending);
-        }
-        new
+        let threads = self.opts.threads.clamp(1, 8);
+        let mut changed: Vec<PathBuf> = if known.len() <= 64 || threads == 1 {
+            known.into_iter().filter(|(p, a, c)| self.adapters[*a].changed(p, c)).map(|(p, _, _)| p).collect()
+        } else {
+            let chunk = known.len().div_ceil(threads);
+            std::thread::scope(|s| {
+                let hs: Vec<_> = known
+                    .chunks(chunk)
+                    .map(|slice| {
+                        s.spawn(move || {
+                            slice
+                                .iter()
+                                .filter(|(p, a, c)| self.adapters[*a].changed(p, c))
+                                .map(|(p, _, _)| p.clone())
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+            })
+        };
+        let gone: Vec<PathBuf> = missing.into_iter().filter(|p| !p.exists()).collect();
+        changed.extend(unseen);
+        (changed, gone)
     }
 
-    async fn process(self: Arc<Self>, src: PathBuf) {
-        let p = src.clone();
-        let exists = tokio::task::spawn_blocking(move || p.exists()).await.unwrap_or(true);
-        if !exists {
-            let pending = {
-                let mut st = self.state.write().unwrap();
-                self.remove_source(&mut st, &src)
-            };
-            self.publish(pending);
-            return;
+    fn lookup_source(&self, src: &Path) -> Option<(usize, Cursor)> {
+        let st = self.state.read().unwrap();
+        st.sources.get(src).map(|s| (s.adapter, s.cursor.clone()))
+    }
+
+    fn read_source(&self, src: &Path, known: Option<(usize, Cursor)>) -> ReadOutcome {
+        if !src.exists() {
+            return ReadOutcome::Gone;
         }
-        if self.tombstoned(&src) {
-            let (me, p) = (self.clone(), src.clone());
-            if !tokio::task::spawn_blocking(move || me.admit(&p)).await.unwrap_or(false) {
-                return;
-            }
+        if self.tombstoned(src) && !self.admit(src) {
+            return ReadOutcome::Skip;
         }
-        let known = {
-            let st = self.state.read().unwrap();
-            st.sources.get(&src).map(|s| (s.adapter, s.cursor.clone()))
-        };
         let (adapter, cursor) = match known {
             Some((a, c)) => (a, Some(c)),
             // A source born while running is new content: follow it from the start so its
             // first records are broadcast (adapters fall back to a summary when it is huge).
-            None => match self.adapters.iter().position(|a| a.source_for(&src).as_deref() == Some(src.as_path())) {
+            None => match self.adapters.iter().position(|a| a.source_for(src).as_deref() == Some(src)) {
                 Some(a) => (a, Some(Cursor::default())),
-                None => return,
+                None => return ReadOutcome::Skip,
             },
         };
-        let a = self.adapters[adapter].clone();
-        let path = src.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            let out = a.read(&path, cursor.as_ref());
-            let still_there = out.is_ok() || path.exists();
-            (out, still_there)
-        })
-        .await;
-        match res {
-            Ok((Ok(out), _)) => {
+        match self.adapters[adapter].read(src, cursor.as_ref()) {
+            Ok(out) => ReadOutcome::Applied(adapter, out),
+            Err(err) => {
+                let still_there = src.exists();
+                ReadOutcome::Error(format!("{}: {err:#}", src.display()), still_there)
+            }
+        }
+    }
+
+    fn apply_read_outcome(&self, src: &Path, outcome: ReadOutcome) {
+        match outcome {
+            ReadOutcome::Gone => {
                 let pending = {
                     let mut st = self.state.write().unwrap();
-                    self.apply(&mut st, adapter, &src, out, true, now_ms())
+                    self.remove_source(&mut st, src)
                 };
                 self.publish(pending);
-                self.usage_touch(&src);
             }
-            Ok((Err(err), still_there)) => {
-                if !self.tombstoned(&src) && still_there {
-                    self.note_error(&format!("{}: {err:#}", src.display()));
+            ReadOutcome::Skip => {}
+            ReadOutcome::Applied(adapter, out) => {
+                let pending = {
+                    let mut st = self.state.write().unwrap();
+                    self.apply(&mut st, adapter, src, out, true, now_ms())
+                };
+                self.publish(pending);
+                self.usage_touch(src);
+            }
+            ReadOutcome::Error(msg, still_there) => {
+                if !self.tombstoned(src) && still_there {
+                    self.note_error(&msg);
                 }
             }
-            Err(err) => self.note_error(&format!("{}: {err}", src.display())),
         }
+    }
+
+    fn spawn_read(self: &Arc<Self>, src: PathBuf, high_priority: bool, tx: mpsc::UnboundedSender<Msg>) {
+        let known = self.lookup_source(&src);
+        let me = self.clone();
+        let path = src.clone();
+        let err_path = src.clone();
+        tokio::spawn(async move {
+            let outcome = match tokio::task::spawn_blocking(move || me.read_source(&path, known)).await {
+                Ok(outcome) => outcome,
+                Err(err) => ReadOutcome::Error(format!("{}: {err}", err_path.display()), true),
+            };
+            let _ = tx.send(Msg::ReadDone { src, high_priority, outcome });
+        });
+    }
+
+    async fn process(self: Arc<Self>, src: PathBuf) {
+        let known = self.lookup_source(&src);
+        let me = self.clone();
+        let path = src.clone();
+        let outcome = match tokio::task::spawn_blocking(move || me.read_source(&path, known)).await {
+            Ok(outcome) => outcome,
+            Err(err) => ReadOutcome::Error(format!("{}: {err}", src.display()), true),
+        };
+        self.apply_read_outcome(&src, outcome);
     }
 
     /// Probe liveness off the loop; the result comes back as [`Msg::Probed`].

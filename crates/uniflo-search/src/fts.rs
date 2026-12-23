@@ -337,6 +337,7 @@ struct Inner {
     /// Other processes writing the index file, as of the last scan (see [`peers`]).
     peers: Mutex<(Option<Instant>, Vec<FtsWriter>)>,
     scanning_peers: AtomicBool,
+    contentions: AtomicU64,
     /// Monotonic version bumped on every write commit or reader reload (for response caches).
     generation: AtomicU64,
     /// Active helper threads verifying cold blocks across all concurrent searches.
@@ -407,6 +408,17 @@ fn open_writer(path: &Path, tag: &str) -> Result<(Connection, store::OpenState, 
         store::clear_progress_non_pinned(&conn)?;
     }
     Ok((conn, state, migrating))
+}
+
+fn is_locked(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<rusqlite::Error>().or_else(|| err.root_cause().downcast_ref::<rusqlite::Error>()).is_some_and(
+        |e| match e {
+            rusqlite::Error::SqliteFailure(code, _) => {
+                matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            }
+            _ => false,
+        },
+    )
 }
 
 impl Fts {
@@ -487,6 +499,7 @@ impl Fts {
             cold_verified: AtomicUsize::new(0),
             peers: Mutex::new((None, Vec::new())),
             scanning_peers: AtomicBool::new(false),
+            contentions: AtomicU64::new(0),
             generation: AtomicU64::new(1),
             active_verify_threads: AtomicUsize::new(0),
         });
@@ -625,6 +638,11 @@ impl Fts {
     /// Explicit queued writes can acquire it again; a daemon should keep following instead.
     pub fn release_writer_when_idle(&self) {
         self.inner.park_when_idle.store(true, Ordering::Release);
+    }
+
+    /// Times a write transaction backed off due to transient SQLite busy / lock contention.
+    pub fn contentions(&self) -> u64 {
+        self.inner.contentions.load(Ordering::Relaxed)
     }
 
     /// Blocking: run a query (see `docs/search.md#全文检索`).
@@ -1752,7 +1770,11 @@ impl Writer {
                 if needs_writer && Instant::now() >= self.next_reconcile {
                     self.next_reconcile = Instant::now() + Duration::from_secs(1);
                     if let Err(e) = self.claim_writer() {
-                        self.inner.note_error(format!("writer lease: {e:#}"));
+                        if is_locked(&e) {
+                            self.note_contention(&format!("{e:#}"));
+                        } else {
+                            self.inner.note_error(format!("writer lease: {e:#}"));
+                        }
                     }
                 }
                 if self.lease.is_none() {
@@ -1870,6 +1892,11 @@ impl Writer {
     /// A session's retries are over once one of its units goes through.
     fn recovered(&self, key: &str) {
         self.backoff.borrow_mut().remove(key);
+    }
+
+    fn note_contention(&self, msg: &str) {
+        self.inner.contentions.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!("full-text index: transient write contention ({msg}); backing off");
     }
 
     fn note_data_version(&self) {
@@ -2232,7 +2259,11 @@ impl Writer {
             match self.unit_quiet(|w, tx| remove(w, tx, &gone)) {
                 Ok(delta) => self.add_events(delta),
                 Err(Fail::Begin(e)) => {
-                    self.inner.note_error(format!("write: {e:#}"));
+                    if is_locked(&e) {
+                        self.note_contention(&format!("{e:#}"));
+                    } else {
+                        self.inner.note_error(format!("write: {e:#}"));
+                    }
                 }
                 // One session cannot be removed: take the others out one by one.
                 Err(Fail::Unit(_)) => {
@@ -2477,7 +2508,11 @@ impl Writer {
                 }
                 Err(Fail::Begin(e)) => {
                     // Nothing was attempted: keep them for the next turn.
-                    self.inner.note_error(format!("write: {e:#}"));
+                    if is_locked(&e) {
+                        self.note_contention(&format!("{e:#}"));
+                    } else {
+                        self.inner.note_error(format!("write: {e:#}"));
+                    }
                     self.cold_rows = jobs.iter().map(|j| j.events.len()).sum();
                     self.cold_since = Some(Instant::now());
                     self.cold_batch = jobs;
@@ -2633,7 +2668,11 @@ impl Writer {
             }
             Err(Fail::Begin(e)) => {
                 // Nothing was written: the sessions are caught up by the next reconcile.
-                self.inner.note_error(format!("write: {e:#}"));
+                if is_locked(&e) {
+                    self.note_contention(&format!("{e:#}"));
+                } else {
+                    self.inner.note_error(format!("write: {e:#}"));
+                }
                 self.seen_seq.set(None);
                 self.next_reconcile = self.next_reconcile.min(Instant::now() + Duration::from_secs(1));
             }
@@ -2764,12 +2803,20 @@ impl Writer {
                     done.push(true);
                 }
                 Err(Fail::Begin(e)) => {
-                    self.inner.note_error(format!("write: {e:#}"));
+                    if is_locked(&e) {
+                        self.note_contention(&format!("{e:#}"));
+                    } else {
+                        self.inner.note_error(format!("write: {e:#}"));
+                    }
                     begin_failed = true;
                     done.push(false);
                 }
                 Err(Fail::Unit(e)) => {
-                    self.inner.note_error(format!("{label}: {e:#}"));
+                    if is_locked(&e) {
+                        self.note_contention(&format!("{e:#}"));
+                    } else {
+                        self.inner.note_error(format!("{label}: {e:#}"));
+                    }
                     done.push(false);
                 }
             }
@@ -2872,11 +2919,19 @@ impl Writer {
         match self.unit_quiet(f) {
             Ok(v) => Ok(v),
             Err(Fail::Begin(e)) => {
-                self.inner.note_error(format!("write: {e:#}"));
+                if is_locked(&e) {
+                    self.note_contention(&format!("{e:#}"));
+                } else {
+                    self.inner.note_error(format!("write: {e:#}"));
+                }
                 Err(e)
             }
             Err(Fail::Unit(e)) => {
-                self.inner.note_error(format!("{label}: {e:#}"));
+                if is_locked(&e) {
+                    self.note_contention(&format!("{e:#}"));
+                } else {
+                    self.inner.note_error(format!("{label}: {e:#}"));
+                }
                 Err(anyhow::anyhow!("{e:#}"))
             }
         }
@@ -2913,7 +2968,11 @@ impl Writer {
     /// Drop the open transaction. The in-memory session map and row count may describe writes
     /// that never landed, so both are reloaded and the next turn reconciles again.
     fn rollback(&self, err: &anyhow::Error) {
-        self.inner.note_error(format!("write: {err:#}"));
+        if is_locked(err) {
+            self.note_contention(&format!("{err:#}"));
+        } else {
+            self.inner.note_error(format!("write: {err:#}"));
+        }
         if self.tx_since.take().is_some() {
             let _ = self.conn.execute_batch("ROLLBACK");
         }

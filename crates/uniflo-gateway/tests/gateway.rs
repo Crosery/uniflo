@@ -187,6 +187,12 @@ async fn rest_endpoints_shapes_and_paging() {
     assert_eq!(v.as_array().unwrap().len(), 1);
     assert_eq!(v[0]["key"], "claude:other");
     assert_eq!(v[0]["cwd"], "/w/demo");
+    // ChatUI sends the direct `parent` parameter. It must be applied as a real
+    // filter instead of being silently ignored as an unknown query parameter.
+    let children = get(s.addr, "/v1/sessions?parent=claude:missing", &[]).await.json();
+    assert_eq!(children.as_array().unwrap().len(), 0);
+    let children_via_query = get(s.addr, "/v1/sessions?q=parent%3Aclaude%3Amissing", &[]).await.json();
+    assert_eq!(children_via_query.as_array().unwrap().len(), 0);
 
     let nd = get(s.addr, "/v1/sessions?format=ndjson&q=h:claude", &[]).await;
     assert_eq!(nd.header("content-type"), Some("application/x-ndjson"));

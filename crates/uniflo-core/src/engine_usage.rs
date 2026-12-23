@@ -488,7 +488,7 @@ impl Engine {
             }
         }
         if any_changed {
-            self.dirty.store(true, Ordering::Relaxed);
+            self.mark_dirty();
         }
         self.publish(out);
     }

@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Command;
 use std::sync::Mutex;
+#[cfg(unix)]
+use std::sync::RwLock;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -124,7 +128,7 @@ impl ProcCache {
 /// and a full listing costs about 0.1 s of CPU (most of a second of wall time) with a few
 /// thousand processes; separate listings per harness added up to several per second.
 #[cfg(unix)]
-const SHARED_PS_TTL: Duration = Duration::from_secs(2);
+const SHARED_PS_TTL: Duration = Duration::from_secs(3);
 
 /// One `ps` line split once: pid, the start-time words, the command.
 #[allow(dead_code)]
@@ -138,11 +142,25 @@ struct PsLine {
 type Listing = std::sync::Arc<Vec<PsLine>>;
 
 #[cfg(unix)]
-static SHARED_PS: Mutex<Option<(Instant, Listing)>> = Mutex::new(None);
+static SHARED_PS: RwLock<Option<(Instant, Listing)>> = RwLock::new(None);
+#[cfg(unix)]
+static SHARED_PS_REFRESHING: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
+static SHARED_PS_COLD_INIT: Mutex<()> = Mutex::new(());
+
+#[cfg(unix)]
+struct RefreshGuard;
+
+#[cfg(unix)]
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        SHARED_PS_REFRESHING.store(false, Ordering::Release);
+    }
+}
 
 /// [`list`] over a `ps` listing shared across callers (at most [`SHARED_PS_TTL`] old), with
-/// the time that listing was taken. Concurrent callers wait for one listing instead of each
-/// starting their own.
+/// the time that listing was taken. Concurrent callers share the cached listing without
+/// blocking on a global mutex while `ps` executes.
 #[cfg(unix)]
 pub fn list_shared(keep: fn(&str) -> bool, files: Option<fn(&Path) -> bool>) -> (Instant, Vec<Proc>) {
     let (at, mut procs) = shared(keep);
@@ -153,15 +171,41 @@ pub fn list_shared(keep: fn(&str) -> bool, files: Option<fn(&Path) -> bool>) -> 
 /// The shared listing's processes that satisfy `keep`, without cwd or open files.
 #[cfg(unix)]
 fn shared(keep: fn(&str) -> bool) -> (Instant, Vec<Proc>) {
-    let (at, lines) = {
-        let mut g = SHARED_PS.lock().unwrap();
-        match g.as_ref() {
-            Some((at, lines)) if at.elapsed() < SHARED_PS_TTL => (*at, lines.clone()),
-            _ => {
-                let at = Instant::now();
-                let lines: Listing = std::sync::Arc::new(ps().lines().filter_map(split_ps_line).collect());
-                *g = Some((at, lines.clone()));
+    let cached = {
+        let g = SHARED_PS.read().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map(|(at, lines)| (*at, lines.clone()))
+    };
+    let (at, lines) = match cached {
+        Some((at, lines)) if at.elapsed() < SHARED_PS_TTL => (at, lines),
+        Some((at, lines)) => {
+            // Single-flight refresh without holding SHARED_PS across `ps()`; concurrent callers
+            // receive the last warm snapshot immediately instead of parking worker threads.
+            if SHARED_PS_REFRESHING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                let _guard = RefreshGuard;
+                let fresh_at = Instant::now();
+                let fresh_lines: Listing = std::sync::Arc::new(ps().lines().filter_map(split_ps_line).collect());
+                let mut w = SHARED_PS.write().unwrap_or_else(|e| e.into_inner());
+                *w = Some((fresh_at, fresh_lines.clone()));
+                (fresh_at, fresh_lines)
+            } else {
                 (at, lines)
+            }
+        }
+        None => {
+            // Cold start: serialize only the initial empty-cache fill so every caller gets data.
+            let _cold = SHARED_PS_COLD_INIT.lock().unwrap_or_else(|e| e.into_inner());
+            let recheck = {
+                let g = SHARED_PS.read().unwrap_or_else(|e| e.into_inner());
+                g.as_ref().map(|(at, lines)| (*at, lines.clone()))
+            };
+            if let Some(hit) = recheck {
+                hit
+            } else {
+                let fresh_at = Instant::now();
+                let fresh_lines: Listing = std::sync::Arc::new(ps().lines().filter_map(split_ps_line).collect());
+                let mut w = SHARED_PS.write().unwrap_or_else(|e| e.into_inner());
+                *w = Some((fresh_at, fresh_lines.clone()));
+                (fresh_at, fresh_lines)
             }
         }
     };
@@ -362,8 +406,12 @@ fn inspect(pids: &[u32], files: Option<fn(&Path) -> bool>) -> Inspected {
     {
         let list = pids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
         // Numbered descriptors only: skipping txt/mem mappings keeps lsof fast.
+        // `-O -b -w -n -P` skips kernel-blocking FS calls, DNS lookups, and port-name resolution.
         let fds = if files.is_some() { "cwd,0-65535" } else { "cwd" };
-        let Ok(out) = Command::new("lsof").args(["-a", "-d", fds, "-Ffn", "-p", &list]).output() else {
+        let args = ["-O", "-b", "-w", "-n", "-P", "-a", "-d", fds, "-Ffn", "-p", &list];
+        let out =
+            Command::new("lsof").args(args).output().or_else(|_| Command::new("/usr/sbin/lsof").args(args).output());
+        let Ok(out) = out else {
             return HashMap::new();
         };
         parse_lsof(&String::from_utf8_lossy(&out.stdout), files)

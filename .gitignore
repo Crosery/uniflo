@@ -1,8 +1,3 @@
-# >>> Comet managed project state >>>
-!/.comet/
-/.comet/*
-!/.comet/config.yaml
-# <<< Comet managed project state <<<
 # >>> comet 本机产物（project-norms）>>>
 /.agents/skills/comet*/
 /.claude/skills/comet*/
@@ -14,3 +9,8 @@
 # build output
 /target
 .DS_Store
+# >>> Comet managed project state >>>
+!/.comet/
+/.comet/*
+!/.comet/config.yaml
+# <<< Comet managed project state <<<

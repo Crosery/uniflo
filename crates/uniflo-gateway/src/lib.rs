@@ -48,7 +48,7 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use cache::{CacheKey, CachedBody, NS_SESSIONS, ResponseCache, Singleflight, query_has_relative_time};
+use cache::{CacheKey, CachedBody, NS_EVENTS, NS_SESSIONS, ResponseCache, Singleflight, query_has_relative_time};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use std::convert::Infallible;
@@ -203,7 +203,7 @@ async fn health(State(s): State<AppState>) -> impl IntoResponse {
 }
 
 async fn harnesses(State(s): State<AppState>) -> impl IntoResponse {
-    let mut list = s.engine.harnesses();
+    let mut list = s.engine.harnesses_async().await;
     for h in &mut list {
         h.icon = icons::path(&h.id);
     }
@@ -226,24 +226,38 @@ async fn stats(State(s): State<AppState>) -> impl IntoResponse {
 #[derive(Deserialize)]
 struct ListParams {
     q: Option<String>,
+    /// Direct child lookup used by the ChatUI. Kept separate from `q` so callers
+    /// do not need to construct the search-language form `parent:<key>`.
+    parent: Option<String>,
     limit: Option<usize>,
     format: Option<String>,
 }
 
 async fn sessions(State(s): State<AppState>, Query(p): Query<ListParams>) -> Response {
-    let q_raw = p.q.as_deref().unwrap_or("");
+    let q_raw = match (p.q.as_deref(), p.parent.as_deref()) {
+        (Some(q), Some(parent)) if !q.is_empty() => format!("{q} parent:{parent}"),
+        (Some(q), _) => q.to_owned(),
+        (None, Some(parent)) => format!("parent:{parent}"),
+        (None, None) => String::new(),
+    };
     let limit = p.limit.unwrap_or(100).min(100_000);
     let ndjson = p.format.as_deref() == Some("ndjson");
-    let snap = s.engine.sessions_snapshot();
-    let cacheable = !query_has_relative_time(q_raw);
-    let cache_key =
-        CacheKey { ns: NS_SESSIONS, gen_tag: (snap.generation, 0, 0), key: format!("{q_raw}\0{limit}\0{ndjson}") };
+    let cacheable = !query_has_relative_time(&q_raw);
+    let key_suffix = format!("{q_raw}\0{limit}\0{ndjson}");
+    if cacheable {
+        let fast_key = CacheKey { ns: NS_SESSIONS, gen_tag: (s.engine.state_gen(), 0, 0), key: key_suffix.clone() };
+        if let Some(hit) = s.cache.get(&fast_key) {
+            return with_seq(&s.engine, hit.into_response());
+        }
+    }
+    let snap = s.engine.sessions_snapshot_async().await;
+    let cache_key = CacheKey { ns: NS_SESSIONS, gen_tag: (snap.generation, 0, 0), key: key_suffix.clone() };
     if cacheable && let Some(hit) = s.cache.get(&cache_key) {
         return with_seq(&s.engine, hit.into_response());
     }
-    let q = SearchQuery::parse(q_raw, now_ms());
+    let q = SearchQuery::parse(&q_raw, now_ms());
     let has_text = !q.text.is_empty();
-    let flight_key = format!("sess:{}:{q_raw}\0{limit}\0{ndjson}", snap.generation);
+    let flight_key = format!("sess:{}:{key_suffix}", snap.generation);
     let cache = s.cache.clone();
     let cache_key_save = cache_key.clone();
     let permits = s.cpu_permits.clone();
@@ -308,9 +322,21 @@ async fn events(State(s): State<AppState>, Path(key): Path<String>, Query(p): Qu
     let max = p.max_text.unwrap_or(DEFAULT_MAX_TEXT);
     let ndjson = p.format.as_deref() == Some("ndjson");
     let q = HistoryQuery { before: p.before, limit };
+    let Some(gen_tag) = s.engine.session_events_tag(&key) else {
+        return ApiError(StatusCode::NOT_FOUND, format!("unknown session {key}")).into_response();
+    };
+    let cache_key =
+        CacheKey { ns: NS_EVENTS, gen_tag, key: format!("{key}\0{limit}\0{:?}\0{oldest}\0{max}\0{ndjson}", p.before) };
+    // Oldest pages are commonly used immediately after a rewrite and must observe the file even
+    // before the watcher has advanced the in-memory revision. Cache only the newest-page path.
+    if !oldest && let Some(hit) = s.cache.get(&cache_key) {
+        return with_seq(&s.engine, hit.into_response());
+    }
     let flight_key = format!("ev:{key}:{limit}:{:?}:{oldest}:{max}:{ndjson}", p.before);
     let engine = s.engine.clone();
     let permits = s.io_permits.clone();
+    let cache = s.cache.clone();
+    let cache_key_save = cache_key.clone();
     let res = s
         .flights
         .run(flight_key, move || async move {
@@ -335,7 +361,12 @@ async fn events(State(s): State<AppState>, Path(key): Path<String>, Query(p): Qu
             })
             .await;
             match page {
-                Ok(Ok(body)) => Ok(body),
+                Ok(Ok(body)) => {
+                    if !oldest {
+                        cache.insert(cache_key_save, body.clone());
+                    }
+                    Ok(body)
+                }
                 Ok(Err(err)) => Err((StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}"))),
                 Err(err) => Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string())),
             }

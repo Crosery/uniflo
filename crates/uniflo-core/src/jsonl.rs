@@ -12,10 +12,11 @@ use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use uniflo_schema::{Body, Event, session_key};
 
 /// Summary scan reads this much from the start (grown until one full line fits).
@@ -28,6 +29,10 @@ const MAX_WINDOW: u64 = 64 * 1024 * 1024;
 const REV_CHUNK: u64 = 128 * 1024;
 /// Window of one [`Adapter::read_all`] step.
 const SCAN_CHUNK: u64 = 4 * 1024 * 1024;
+/// Maximum distinct active sources retained in [`JsonlAdapter`]'s first-seen `pos` cache.
+const MAX_POS_SOURCES: usize = 256;
+/// Maximum distinct event IDs retained per source for rewrite `pos` preservation.
+const MAX_POS_IDS_PER_SOURCE: usize = 4096;
 
 /// Native identity of the session a file holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +85,12 @@ pub trait LineDecoder: Send + Sync + 'static {
     }
     fn max_depth(&self) -> usize {
         8
+    }
+    /// Optional targeted source discovery overriding the generic recursive directory walk.
+    /// Harnesses with deterministic source paths (e.g. `brain/<id>/.system_generated/logs/transcript.jsonl`)
+    /// can return `Some(paths)` to avoid recursively descending into massive unrelated sibling trees.
+    fn discover(&self) -> Option<Vec<PathBuf>> {
+        None
     }
     fn live(&self) -> Option<Vec<LiveSession>> {
         None
@@ -181,13 +192,117 @@ struct At<'a> {
     key: &'a str,
 }
 
+/// Bounded per-source first-occurrence byte-offset table matching [`dedupe_events`].
+#[derive(Default)]
+struct SourcePosMap {
+    order: VecDeque<String>,
+    pos: HashMap<String, u64>,
+    last_use: u64,
+}
+
+impl SourcePosMap {
+    fn apply_and_record(&mut self, id: &str, pos: u64) -> u64 {
+        if let Some(first) = self.pos.get_mut(id) {
+            if pos < *first {
+                *first = pos;
+            }
+            return *first;
+        }
+        if self.order.len() >= MAX_POS_IDS_PER_SOURCE
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.pos.remove(&oldest);
+        }
+        let owned = id.to_owned();
+        self.order.push_back(owned.clone());
+        self.pos.insert(owned, pos);
+        pos
+    }
+
+    fn seed_pair(&mut self, id: String, pos: u64) {
+        if let Some(first) = self.pos.get_mut(&id) {
+            if pos < *first {
+                *first = pos;
+            }
+            return;
+        }
+        if self.order.len() >= MAX_POS_IDS_PER_SOURCE
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.pos.remove(&oldest);
+        }
+        self.order.push_back(id.clone());
+        self.pos.insert(id, pos);
+    }
+}
+
+/// Bounded LRU cache of per-source first-occurrence positions so live incremental
+/// JSONL rewrites emit the exact same `pos` as [`dedupe_events`] without bloating `Cursor`.
+#[derive(Default)]
+struct PosCache {
+    clock: u64,
+    sources: HashMap<PathBuf, SourcePosMap>,
+}
+
+impl PosCache {
+    fn contains(&self, src: &Path) -> bool {
+        self.sources.contains_key(src)
+    }
+
+    fn evict_if_full(&mut self) {
+        while self.sources.len() >= MAX_POS_SOURCES {
+            let Some(oldest_key) = self.sources.iter().min_by_key(|(_, v)| v.last_use).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            self.sources.remove(&oldest_key);
+        }
+    }
+
+    fn entry_mut(&mut self, src: &Path, reset: bool) -> &mut SourcePosMap {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if reset || !self.sources.contains_key(src) {
+            if !self.sources.contains_key(src) {
+                self.evict_if_full();
+            }
+            let map = SourcePosMap { last_use: tick, ..Default::default() };
+            self.sources.insert(src.to_path_buf(), map);
+        }
+        let entry = self.sources.get_mut(src).unwrap();
+        entry.last_use = tick;
+        entry
+    }
+}
+
 pub struct JsonlAdapter<D: LineDecoder> {
     pub decoder: D,
+    first_pos: Mutex<PosCache>,
 }
 
 impl<D: LineDecoder> JsonlAdapter<D> {
     pub fn new(decoder: D) -> Self {
-        Self { decoder }
+        Self { decoder, first_pos: Mutex::new(PosCache::default()) }
+    }
+
+    /// Populate first-seen event offsets from the recent tail ending at `end_offset`
+    /// when a warm-restarted or LRU-evicted source is followed incrementally.
+    fn seed_prefix_positions(&self, src: &Path, end_offset: u64, key: &str) -> Vec<(String, u64)> {
+        let Ok(mut f) = File::open(src) else { return Vec::new() };
+        let Ok((tail_base, tail)) = read_window_back(&mut f, 0, end_offset, TAIL_BYTES) else {
+            return Vec::new();
+        };
+        let mut scratch = Sink::default();
+        let mut state = D::State::default();
+        self.decode_lines(&tail, tail_base, At { src, key }, &mut state, &mut scratch, true);
+        let mut out = Vec::new();
+        for r in scratch.records {
+            if let Record::Event(e) = r
+                && let Some(pos) = e.pos
+            {
+                out.push((e.id, pos));
+            }
+        }
+        out
     }
 
     /// What opens the batch of a sub-session: its parent and the call that started it.
@@ -325,6 +440,9 @@ impl<D: LineDecoder> Adapter for JsonlAdapter<D> {
     }
 
     fn discover(&self) -> Vec<PathBuf> {
+        if let Some(paths) = self.decoder.discover() {
+            return paths;
+        }
         let mut out = Vec::new();
         for r in self.roots() {
             walk(&r, self.decoder.max_depth(), &|p| self.decoder.is_source(p), &mut out);
@@ -362,6 +480,37 @@ impl<D: LineDecoder> Adapter for JsonlAdapter<D> {
                 let (end, state, read) = self.summary(src, size, &key, &mut sink)?;
                 bytes = read;
                 out.cursor = Cursor { offset: end, size, mtime_ms: mtime, state: to_state(&state) };
+            }
+        }
+        let reset_pos = out.summary || out.reset || cursor.is_none_or(|c| c.offset == 0);
+        let has_events = sink.records.iter().any(|r| matches!(r, Record::Event(_)));
+        let seed_pairs = if !reset_pos
+            && has_events
+            && let Some(c) = cursor
+            && !self.first_pos.lock().unwrap_or_else(|e| e.into_inner()).contains(src)
+        {
+            Some(self.seed_prefix_positions(src, c.offset, &key))
+        } else {
+            None
+        };
+        if reset_pos || has_events {
+            let mut cache = self.first_pos.lock().unwrap_or_else(|e| e.into_inner());
+            let existed = cache.contains(src);
+            let map = cache.entry_mut(src, reset_pos);
+            if !reset_pos
+                && !existed
+                && let Some(pairs) = seed_pairs
+            {
+                for (eid, pos) in pairs {
+                    map.seed_pair(eid, pos);
+                }
+            }
+            for r in &mut sink.records {
+                if let Record::Event(e) = r
+                    && let Some(pos) = e.pos
+                {
+                    e.pos = Some(map.apply_and_record(&e.id, pos));
+                }
             }
         }
         out.batch = sink.into_batch(&sid.id, bytes);
