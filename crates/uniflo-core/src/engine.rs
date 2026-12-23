@@ -854,7 +854,10 @@ impl Engine {
     /// Per-session transcript cache version. Any transcript/meta mutation bumps `rev`, while
     /// unrelated sessions leave this tag stable so hot event pages remain reusable.
     pub fn session_events_tag(&self, key: &str) -> Option<(u64, u64, u64)> {
-        self.state.read().unwrap().sessions.get(key).map(|e| (e.rev, 0, 0))
+        let st = self.state.read().unwrap();
+        let entry = st.sessions.get(key)?;
+        let cursor = st.sources.get(&entry.src).map(|source| &source.cursor);
+        Some(cursor.map_or((0, 0, 0), |c| (c.offset, c.size, c.mtime_ms.max(0) as u64)))
     }
 
     /// Per-session cache version `(entry_rev, kids_rev_sum, pricing_gen)` for `/v1/sessions/{key}/trajectory`.
