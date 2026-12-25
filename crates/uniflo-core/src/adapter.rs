@@ -113,6 +113,21 @@ pub trait Adapter: Send + Sync + 'static {
     /// Newest events of one session (chronological order), paging backwards with `before`.
     fn history(&self, src: &Path, session_id: &str, q: &HistoryQuery) -> Result<Vec<Event>>;
 
+    /// Newest events of one session (chronological order) plus `next_before` when strictly older
+    /// events exist (`pos < first.pos`), paging backwards with `before`.
+    ///
+    /// The default runs [`Adapter::history`] and probes one older event when `first.pos > 0`.
+    /// Adapters that can determine `next_before` in one pass override this.
+    fn history_page(&self, src: &Path, session_id: &str, q: &HistoryQuery) -> Result<(Vec<Event>, Option<u64>)> {
+        let evs = self.history(src, session_id, q)?;
+        let first = evs.first().and_then(|e| e.pos);
+        let more = match first {
+            Some(0) | None => false,
+            Some(pos) => !self.history(src, session_id, &HistoryQuery { before: Some(pos), limit: 1 })?.is_empty(),
+        };
+        Ok((evs, first.filter(|_| more)))
+    }
+
     /// Every record of `src` from its very beginning, in source order, fed to `sink` with its
     /// native session id; returns a cursor [`Adapter::read`] continues from. For consumers
     /// that need complete history (the usage ledger), never the head+tail sample.

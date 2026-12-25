@@ -100,15 +100,9 @@ impl Engine {
         self.pricing.refresh();
         let p = self.pricing.current();
         let (adapter, src, id, archived, model) = {
-            let st = self.state.read().unwrap();
-            let e = st.sessions.get(key).ok_or_else(|| anyhow!("unknown session {key}"))?;
-            (
-                self.adapters[e.adapter].clone(),
-                e.src.clone(),
-                e.session.id.clone(),
-                e.archive.is_some(),
-                e.session.model.clone(),
-            )
+            let route =
+                self.routes.read().unwrap().get(key).cloned().ok_or_else(|| anyhow!("unknown session {key}"))?;
+            (self.adapters[route.adapter].clone(), route.src, route.id, route.archived, route.model)
         };
         {
             let u = self.usage.read().unwrap();
@@ -140,24 +134,13 @@ impl Engine {
     pub fn session_trajectory(&self, key: &str) -> Result<SessionTrajectory> {
         self.pricing.refresh();
         let p = self.pricing.current();
-        let (adapter, src, id, archived, model, kids) = {
-            let st = self.state.read().unwrap();
-            let e = st.sessions.get(key).ok_or_else(|| anyhow!("unknown session {key}"))?;
-            let kids: Vec<Session> = st
-                .sessions
-                .values()
-                .filter(|c| c.session.parent.as_deref() == Some(key))
-                .map(|c| (*c.session).clone())
-                .collect();
-            (
-                self.adapters[e.adapter].clone(),
-                e.src.clone(),
-                e.session.id.clone(),
-                e.archive.is_some(),
-                e.session.model.clone(),
-                kids,
-            )
+        let (adapter, src, id, archived, model) = {
+            let route =
+                self.routes.read().unwrap().get(key).cloned().ok_or_else(|| anyhow!("unknown session {key}"))?;
+            (self.adapters[route.adapter].clone(), route.src, route.id, route.archived, route.model)
         };
+        let (_, kids_arcs) = self.children_for_parent(key);
+        let kids: Vec<Session> = kids_arcs.into_iter().map(|s| (*s).clone()).collect();
         let mut b = trajectory::Builder::new(key, &p);
         if archived {
             // Archives keep one event per id, so a message's usage sits ahead of its later lines.
@@ -190,35 +173,76 @@ impl Engine {
     /// Load cached ledgers for known sources; everything else is queued for a full read
     /// (most recently active first). Returns the queue.
     fn usage_restore(&self) -> Vec<PathBuf> {
-        let mut cached = match self.usage_cache_path() {
-            Some(p) => store::load(&p, &self.usage_tag()),
-            None => Default::default(),
+        // When `index_usage()` already populated the in-memory ledger before `run()`, avoid
+        // redundantly reloading `usage-v1.json`, repricing all ledgers, and bumping `usage_gen`.
+        let already_loaded: HashSet<PathBuf> = {
+            let u = self.usage.read().unwrap();
+            if u.started { u.sources().map(|(p, _)| p.clone()).collect() } else { HashSet::new() }
         };
         let p = self.pricing.current();
         let generation = self.pricing.generation();
         let mut queue: Vec<(i64, PathBuf)> = Vec::new();
         let mut restored: Vec<String> = Vec::new();
-        let archived = self.archived_ledgers();
-        {
+        // Copy only source metadata under a brief read lock, then reprice every restored ledger
+        // completely lock-free so startup/restore never holds `state.read()` or `usage.write()`
+        // across thousands of ledgers.
+        let sources: Vec<(PathBuf, usize, String, i64)> = {
             let st = self.state.read().unwrap();
-            let mut u = self.usage.write().unwrap();
-            for (path, s) in &st.sources {
-                let harness = self.adapters[s.adapter].info().id.to_owned();
-                match cached.remove(path).filter(|c| c.0 == harness) {
-                    Some((h, cursor, mut ledgers)) => {
-                        for l in ledgers.values_mut() {
-                            l.reprice(&p, generation);
-                        }
-                        restored.extend(ledgers.keys().cloned());
-                        store::install(&mut u, path.clone(), s.adapter, h, cursor, ledgers);
+            st.sources
+                .iter()
+                .filter(|(path, _)| !already_loaded.contains(*path))
+                .map(|(path, s)| {
+                    let harness = self.adapters[s.adapter].info().id.to_owned();
+                    let recent = s
+                        .keys
+                        .iter()
+                        .filter_map(|k| st.sessions.get(k))
+                        .map(|e| e.session.updated_at)
+                        .max()
+                        .unwrap_or(0);
+                    (path.clone(), s.adapter, harness, recent)
+                })
+                .collect()
+        };
+        let archived: Vec<_> = if already_loaded.is_empty() {
+            self.archived_ledgers()
+        } else {
+            self.archived_ledgers().into_iter().filter(|(path, _, _)| !already_loaded.contains(path)).collect()
+        };
+        if !already_loaded.is_empty() && sources.is_empty() && archived.is_empty() {
+            return Vec::new();
+        }
+        let mut cached = match self.usage_cache_path() {
+            Some(p) => store::load(&p, &self.usage_tag()),
+            None => Default::default(),
+        };
+        let mut ready_installs = Vec::new();
+        let mut queued_installs = Vec::new();
+        for (path, adapter, harness, recent) in sources {
+            match cached.remove(&path).filter(|c| c.0 == harness) {
+                Some((h, cursor, mut ledgers)) => {
+                    for l in ledgers.values_mut() {
+                        l.reprice(&p, generation);
                     }
-                    None => {
-                        let recent =
-                            s.keys.iter().filter_map(|k| st.sessions.get(k)).map(|e| e.session.updated_at).max();
-                        queue.push((recent.unwrap_or(0), path.clone()));
-                        u.put_source(path.clone(), SourceLedger::queued(s.adapter, harness));
-                    }
+                    restored.extend(ledgers.keys().cloned());
+                    ready_installs.push((path, adapter, h, cursor, ledgers));
                 }
+                None => {
+                    queue.push((recent, path.clone()));
+                    queued_installs.push((path, SourceLedger::queued(adapter, harness)));
+                }
+            }
+        }
+        {
+            let mut u = self.usage.write().unwrap();
+            for (path, adapter, h, cursor, ledgers) in ready_installs {
+                store::install(&mut u, path, adapter, h, cursor, ledgers);
+            }
+            for (path, queued) in queued_installs {
+                if u.source(&path).is_some_and(|s| s.phase == Phase::Ready) {
+                    continue;
+                }
+                u.put_source(path, queued);
             }
             for (path, ledger, key) in archived {
                 u.put_source(path, ledger);
@@ -479,6 +503,7 @@ impl Engine {
             moved.extend(st.recompute_families(&roots).into_iter().filter(|k| !seen.contains(k)));
             if !moved.is_empty() {
                 any_changed = true;
+                self.sync_index_for_keys(&st, &moved);
                 self.bump_state();
             }
             if publish {

@@ -116,6 +116,10 @@ struct Entry {
     /// Per-session monotonic revision bumped on every transcript/meta/usage/family change,
     /// allowing per-session gateway caches to stay hot across unrelated `state_gen` churn.
     rev: u64,
+    /// Strictly monotonic content version bumped only when transcript/sidecar/archive content
+    /// changes (`apply`, `retire`, `unretire`) — immune to live probes, staleness ticks, usage
+    /// refreshes, and family recomputations.
+    content_rev: u64,
     /// Monotonic revision bumped only when `session.model` is written by a transcript/meta read
     /// or full-transcript reconciliation — immune to unrelated `rev` bumps from `family`/`live`.
     model_rev: u64,
@@ -137,6 +141,7 @@ impl Entry {
         Entry {
             key_arc,
             rev,
+            content_rev: 1,
             model_rev: 0,
             session: Arc::new(Session {
                 key,
@@ -275,21 +280,28 @@ impl Entry {
             || self.session.pid != pid
     }
 
-    /// Recompute the published status fields. Returns whether the significant view changed.
-    fn refresh(&mut self, now: i64, w: Windows) -> bool {
+    /// Recompute the published status fields. Returns `(significant, any_changed)` where
+    /// `any_changed` also catches `status_reason`-only updates that mutate `self.session`.
+    fn refresh_inner(&mut self, now: i64, w: Windows) -> (bool, bool) {
         let (status, since, reason, pid) = self.next_published(now, w);
         self.tracker_since = self.tracker.since;
         self.turn_ended = false;
         let significant =
             self.session.status != status || self.session.status_since != since || self.session.pid != pid;
-        if significant || self.session.status_reason != reason {
+        let any_changed = significant || self.session.status_reason != reason;
+        if any_changed {
             let s = Arc::make_mut(&mut self.session);
             s.status = status;
             s.status_since = since;
             s.status_reason = reason;
             s.pid = pid;
         }
-        significant
+        (significant, any_changed)
+    }
+
+    /// Recompute the published status fields. Returns whether the significant view changed.
+    fn refresh(&mut self, now: i64, w: Windows) -> bool {
+        self.refresh_inner(now, w).0
     }
 }
 
@@ -326,9 +338,41 @@ struct SessionRoute {
     src: PathBuf,
     id: String,
     archived: bool,
-    offset: u64,
-    size: u64,
-    mtime_ms: i64,
+    model: Option<String>,
+    rev: u64,
+    content_rev: u64,
+    session: Arc<Session>,
+}
+
+impl SessionRoute {
+    fn from_entry(entry: &Entry) -> Self {
+        SessionRoute {
+            adapter: entry.adapter,
+            src: entry.src.clone(),
+            id: entry.session.id.clone(),
+            archived: entry.archive.is_some(),
+            model: entry.session.model.clone(),
+            rev: entry.rev,
+            content_rev: entry.content_rev,
+            session: entry.session.clone(),
+        }
+    }
+}
+
+/// Incrementally maintained `parent -> children` index and strictly monotonic per-parent
+/// revision table so `?parent=<key>` queries run in O(k) without rebuilding `SessionSnapshot`
+/// or busting caches on unrelated `state_gen` churn.
+#[derive(Default)]
+struct ParentIndex {
+    /// Direct children per parent, kept sorted newest-first (`updated_at DESC, key ASC`).
+    by_parent: HashMap<String, Vec<Arc<Session>>>,
+    /// Reverse lookup (`child_key -> parent_key`) so removals and reparentings always find the
+    /// prior parent without extra caller bookkeeping.
+    child_parent: HashMap<String, String>,
+    /// Strictly monotonic per-parent revision; entries are never deleted or reset to 0 even when
+    /// the last child is removed so per-key caches can safely cache empty `[]` results.
+    parent_rev: HashMap<String, u64>,
+    next_rev: u64,
 }
 
 impl State {
@@ -578,8 +622,14 @@ pub struct Engine {
     opts: EngineOptions,
     tag: String,
     state: RwLock<State>,
-    /// Small immutable routing mirror used by transcript reads while a large state apply is in progress.
+    /// Incrementally maintained per-session routing mirror used by transcript/usage/session reads
+    /// without blocking on `state.write()`. Lock order: always acquired AFTER `state` if nested.
     routes: RwLock<HashMap<String, SessionRoute>>,
+    /// Incrementally maintained `parent -> children` inverted index with monotonic `parent_rev`.
+    /// Lock order: always acquired AFTER `state` and `routes` if nested.
+    children: RwLock<ParentIndex>,
+    /// Strictly monotonic content revision counter for `Entry::content_rev`.
+    next_content_rev: AtomicU64,
     /// Monotonic generation bumped inside every `state.write()` that mutates sessions/sources.
     state_gen: AtomicU64,
     /// Monotonic generation bumped only when session membership changes (added, removed, archived),
@@ -656,6 +706,8 @@ impl Engine {
             tag,
             state: RwLock::new(State::default()),
             routes: RwLock::new(HashMap::new()),
+            children: RwLock::new(ParentIndex::default()),
+            next_content_rev: AtomicU64::new(1),
             state_gen: AtomicU64::new(1),
             membership_gen: AtomicU64::new(1),
             session_count: AtomicUsize::new(0),
@@ -694,6 +746,10 @@ impl Engine {
 
     pub(super) fn bump_state(&self) {
         self.state_gen.fetch_add(1, Ordering::Release);
+    }
+
+    fn next_content_rev(&self) -> u64 {
+        self.next_content_rev.fetch_add(1, Ordering::Relaxed)
     }
 
     pub(super) fn bump_membership(&self) {
@@ -758,7 +814,8 @@ impl Engine {
             }
         }
         let _guard = self.snapshot_build.lock().unwrap();
-        let want = self.state_gen.load(Ordering::Acquire);
+        // Compare against entry `want` (linearizable to call start) so queued waiters coalesce
+        // onto the snapshot just published instead of forming a serial rebuild convoy under churn.
         {
             let cur = self.snapshot.read().unwrap();
             if cur.generation >= want {
@@ -782,7 +839,6 @@ impl Engine {
             }
         }
         let _guard = self.snapshot_async_build.lock().await;
-        let want = self.state_gen.load(Ordering::Acquire);
         {
             let cur = self.snapshot.read().unwrap();
             if cur.generation >= want {
@@ -842,7 +898,16 @@ impl Engine {
                 return cur.by_key.get(key).cloned();
             }
         }
-        // Snapshot is stale: look up one key in O(1) instead of rebuilding & sorting all sessions.
+        {
+            let routes = self.routes.read().unwrap();
+            if let Some(route) = routes.get(key) {
+                return Some(route.session.clone());
+            }
+            if !routes.is_empty() || self.session_count.load(Ordering::Acquire) == 0 {
+                return None;
+            }
+        }
+        // Fallback only when a unit test mutates `self.state` directly bypassing Engine methods.
         self.state.read().unwrap().sessions.get(key).map(|e| e.session.clone())
     }
 
@@ -850,23 +915,121 @@ impl Engine {
         self.routes.read().unwrap().contains_key(key)
     }
 
-    fn refresh_routes(&self, st: &State) {
-        let mut routes = self.routes.write().unwrap();
-        for (key, entry) in &st.sessions {
-            routes.insert(
-                key.clone(),
-                SessionRoute {
-                    adapter: entry.adapter,
-                    src: entry.src.clone(),
-                    id: entry.session.id.clone(),
-                    archived: entry.archive.is_some(),
-                    offset: st.sources.get(&entry.src).map_or(0, |s| s.cursor.offset),
-                    size: st.sources.get(&entry.src).map_or(0, |s| s.cursor.size),
-                    mtime_ms: st.sources.get(&entry.src).map_or(0, |s| s.cursor.mtime_ms),
-                },
-            );
+    /// Strictly monotonic revision for a parent session's direct children (`0` if never had any).
+    pub fn parent_rev(&self, parent: &str) -> u64 {
+        self.children.read().unwrap().parent_rev.get(parent).copied().unwrap_or(0)
+    }
+
+    /// Atomically returns `(parent_rev, direct_children)` sorted newest-first (`updated_at DESC, key ASC`).
+    pub fn children_for_parent(&self, parent: &str) -> (u64, Vec<Arc<Session>>) {
+        let idx = self.children.read().unwrap();
+        let rev = idx.parent_rev.get(parent).copied().unwrap_or(0);
+        let kids = idx.by_parent.get(parent).cloned().unwrap_or_default();
+        (rev, kids)
+    }
+
+    /// Incrementally synchronize `routes` and `children` for only the `keys` mutated or removed
+    /// inside the caller's `state.write()` critical section. O(k) instead of O(N).
+    fn sync_index_for_keys(&self, st: &State, keys: &[String]) {
+        if keys.is_empty() {
+            return;
         }
-        routes.retain(|key, _| st.sessions.contains_key(key));
+        {
+            let mut routes = self.routes.write().unwrap();
+            for key in keys {
+                match st.sessions.get(key) {
+                    Some(entry) => {
+                        routes.insert(key.clone(), SessionRoute::from_entry(entry));
+                    }
+                    None => {
+                        routes.remove(key);
+                    }
+                }
+            }
+        }
+        {
+            let mut idx = self.children.write().unwrap();
+            let mut dirty_parents: HashSet<String> = HashSet::new();
+            for key in keys {
+                let old_parent = idx.child_parent.get(key).cloned();
+                let new_session = st.sessions.get(key).map(|e| e.session.clone());
+                let new_parent = new_session.as_ref().and_then(|s| s.parent.clone());
+                if old_parent != new_parent {
+                    if let Some(old_p) = old_parent {
+                        if let Some(list) = idx.by_parent.get_mut(&old_p) {
+                            list.retain(|s| s.key != *key);
+                            if list.is_empty() {
+                                idx.by_parent.remove(&old_p);
+                            }
+                        }
+                        dirty_parents.insert(old_p);
+                    }
+                    if let (Some(new_p), Some(sess)) = (new_parent, new_session) {
+                        idx.child_parent.insert(key.clone(), new_p.clone());
+                        let list = idx.by_parent.entry(new_p.clone()).or_default();
+                        if let Some(slot) = list.iter_mut().find(|s| s.key == *key) {
+                            *slot = sess;
+                        } else {
+                            list.push(sess);
+                        }
+                        dirty_parents.insert(new_p);
+                    } else {
+                        idx.child_parent.remove(key);
+                    }
+                } else if let (Some(p), Some(sess)) = (new_parent, new_session) {
+                    let list = idx.by_parent.entry(p.clone()).or_default();
+                    if let Some(slot) = list.iter_mut().find(|s| s.key == *key) {
+                        *slot = sess;
+                    } else {
+                        list.push(sess);
+                    }
+                    dirty_parents.insert(p);
+                }
+            }
+            for p in dirty_parents {
+                if let Some(list) = idx.by_parent.get_mut(&p) {
+                    list.sort_unstable_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.key.cmp(&b.key)));
+                }
+                idx.next_rev += 1;
+                let rev = idx.next_rev;
+                idx.parent_rev.insert(p, rev);
+            }
+        }
+    }
+
+    /// One-shot full build of `routes` and `children` at the end of [`Engine::index`].
+    fn rebuild_routes_and_children(&self, st: &State) {
+        {
+            let mut routes = self.routes.write().unwrap();
+            routes.clear();
+            routes.reserve(st.sessions.len());
+            for (key, entry) in &st.sessions {
+                routes.insert(key.clone(), SessionRoute::from_entry(entry));
+            }
+        }
+        {
+            let mut idx = self.children.write().unwrap();
+            idx.by_parent.clear();
+            idx.child_parent.clear();
+            for (key, entry) in &st.sessions {
+                if let Some(parent) = &entry.session.parent {
+                    idx.child_parent.insert(key.clone(), parent.clone());
+                    idx.by_parent.entry(parent.clone()).or_default().push(entry.session.clone());
+                }
+            }
+            for list in idx.by_parent.values_mut() {
+                list.sort_unstable_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.key.cmp(&b.key)));
+            }
+            idx.next_rev += 1;
+            let rev = idx.next_rev;
+            for r in idx.parent_rev.values_mut() {
+                *r = rev;
+            }
+            let parents: Vec<String> = idx.by_parent.keys().cloned().collect();
+            for p in parents {
+                idx.parent_rev.insert(p, rev);
+            }
+        }
     }
 
     pub fn session(&self, key: &str) -> Option<Session> {
@@ -877,9 +1040,9 @@ impl Engine {
     /// Stays stable for idle sessions even while unrelated sessions advance global `state_gen`.
     pub fn session_usage_tag(&self, key: &str) -> Option<(u64, u64, u64)> {
         let (rev, src) = {
-            let st = self.state.read().unwrap();
-            let e = st.sessions.get(key)?;
-            (e.rev, e.src.clone())
+            let routes = self.routes.read().unwrap();
+            let r = routes.get(key)?;
+            (r.rev, r.src.clone())
         };
         let ready = {
             let u = self.usage.read().unwrap();
@@ -888,11 +1051,12 @@ impl Engine {
         Some((rev, u64::from(ready), self.pricing.generation()))
     }
 
-    /// Per-session transcript cache version. Any transcript/meta mutation bumps `rev`, while
-    /// unrelated sessions leave this tag stable so hot event pages remain reusable.
+    /// Per-session strictly monotonic transcript/sidecar/archive cache version.
+    /// Immune to live probes, staleness ticks, usage refreshes, and family recomputations.
     pub fn session_events_tag(&self, key: &str) -> Option<(u64, u64, u64)> {
-        let route = self.routes.read().unwrap().get(key)?.clone();
-        Some((route.offset, route.size, route.mtime_ms.max(0) as u64))
+        let routes = self.routes.read().unwrap();
+        let route = routes.get(key)?;
+        Some((route.content_rev, 0, 0))
     }
 
     /// Per-session cache version `(entry_rev, kids_rev_sum, pricing_gen)` for `/v1/sessions/{key}/trajectory`.
@@ -904,9 +1068,20 @@ impl Engine {
             let e = st.sessions.get(key)?;
             let mut sum = 0u64;
             if e.session.family.is_some() {
-                for c in st.sessions.values() {
-                    if c.session.parent.as_deref() == Some(key) {
-                        sum = sum.wrapping_add(c.rev);
+                let children = self.children.read().unwrap();
+                if !children.by_parent.is_empty() || !children.child_parent.is_empty() {
+                    if let Some(kids) = children.by_parent.get(key) {
+                        for kid in kids {
+                            if let Some(c) = st.sessions.get(&kid.key) {
+                                sum = sum.wrapping_add(c.rev);
+                            }
+                        }
+                    }
+                } else {
+                    for c in st.sessions.values() {
+                        if c.session.parent.as_deref() == Some(key) {
+                            sum = sum.wrapping_add(c.rev);
+                        }
                     }
                 }
             }
@@ -927,13 +1102,10 @@ impl Engine {
         }
     }
 
-    /// Blocking: reads the transcript through the owning adapter.
+    /// Blocking: reads the transcript through the owning adapter via lightweight read routing.
     pub fn history(&self, key: &str, q: &HistoryQuery) -> Result<Vec<Event>> {
-        let (adapter, src, id, archived) = {
-            let st = self.state.read().unwrap();
-            let e = st.sessions.get(key).ok_or_else(|| anyhow!("unknown session {key}"))?;
-            (self.adapters[e.adapter].clone(), e.src.clone(), e.session.id.clone(), e.archive.is_some())
-        };
+        let route = self.routes.read().unwrap().get(key).cloned().ok_or_else(|| anyhow!("unknown session {key}"))?;
+        let (adapter, src, id, archived) = (self.adapters[route.adapter].clone(), route.src, route.id, route.archived);
         if archived {
             return Self::archived_history(&src, q);
         }
@@ -941,20 +1113,14 @@ impl Engine {
     }
 
     /// Blocking: reads one history page and whether older events exist (`next_before`),
-    /// avoiding a second archive decode or a redundant probe when already at offset 0.
+    /// delegating to [`Adapter::history_page`] for single-pass paging.
     pub fn history_page(&self, key: &str, q: &HistoryQuery) -> Result<(Vec<Event>, Option<u64>)> {
         let route = self.routes.read().unwrap().get(key).cloned().ok_or_else(|| anyhow!("unknown session {key}"))?;
         let (adapter, src, id, archived) = (self.adapters[route.adapter].clone(), route.src, route.id, route.archived);
         if archived {
             return Self::archived_history_page(&src, q);
         }
-        let evs = adapter.history(&src, &id, q)?;
-        let first = evs.first().and_then(|e| e.pos);
-        let more = match first {
-            Some(0) | None => false,
-            Some(pos) => !adapter.history(&src, &id, &HistoryQuery { before: Some(pos), limit: 1 })?.is_empty(),
-        };
-        Ok((evs, first.filter(|_| more)))
+        adapter.history_page(&src, &id, q)
     }
 
     /// Blocking: first events of a session in source order, keeping later updates to those ids.
@@ -1154,11 +1320,14 @@ impl Engine {
             cursor: Cursor::default(),
             keys: Vec::new(),
         });
+        let mut touched: Vec<String> = Vec::new();
         if out.reset {
             for k in &source.keys {
                 if let Some(e) = st.sessions.get_mut(k) {
                     e.tracker = StatusTracker::default();
                     Arc::make_mut(&mut e.session).preview = None;
+                    e.content_rev = self.next_content_rev();
+                    touched.push(k.clone());
                 }
             }
         }
@@ -1172,14 +1341,18 @@ impl Engine {
             if !source.keys.contains(&key) {
                 source.keys.push(key.clone());
             }
+            let mut init_rev = base_rev;
             if let Some(old) = st.sessions.get(&key).filter(|e| e.archive.is_some()) {
+                init_rev = init_rev.max(old.rev);
                 self.unarchive(old);
                 st.sessions.remove(&key);
                 membership_changed = true;
             }
             let entry = st.sessions.entry(key.clone()).or_insert_with(|| {
                 membership_changed = true;
-                Entry::new(key.clone(), harness, &id, adapter, src, base_rev)
+                let mut e = Entry::new(key.clone(), harness, &id, adapter, src, init_rev);
+                e.content_rev = self.next_content_rev();
+                e
             });
             before.entry(key).or_insert_with(|| {
                 (entry.session.updated_at > 0 || entry.tracker.since > 0).then(|| entry.session.clone())
@@ -1200,6 +1373,8 @@ impl Engine {
         for (key, prev) in before {
             let Some(entry) = st.sessions.get_mut(&key) else { continue };
             entry.rev = entry.rev.wrapping_add(1);
+            entry.content_rev = self.next_content_rev();
+            touched.push(key.clone());
             if entry.session.updated_at == 0 {
                 Arc::make_mut(&mut entry.session).updated_at = out.cursor.mtime_ms;
             }
@@ -1219,9 +1394,13 @@ impl Engine {
         let mut roots = st.ancestors_of(linked.iter().map(String::as_str));
         roots.extend(linked);
         for k in st.recompute_families(&roots) {
+            touched.push(k.clone());
             if live && sent.insert(k.clone()) {
                 pending.extend(st.sessions.get(&k).map(|e| Pending::Session((*e.session).clone())));
             }
+        }
+        if live {
+            self.sync_index_for_keys(st, &touched);
         }
         self.mark_dirty();
         self.sync_counts(st);
@@ -1243,14 +1422,18 @@ impl Engine {
             s.keys.into_iter().filter(|k| st.sessions.get(k).is_some_and(|e| e.src == src)).collect();
         let above = st.ancestors_of(gone.iter().map(String::as_str));
         let removed_any = !gone.is_empty();
+        let mut touched: Vec<String> = Vec::with_capacity(gone.len() + above.len());
         for k in gone {
             st.sessions.remove(&k);
+            touched.push(k.clone());
             out.push(Pending::Removed(k));
         }
         // The families above the removed sessions shrink.
         for k in st.recompute_families(&above) {
+            touched.push(k.clone());
             out.extend(st.sessions.get(&k).map(|e| Pending::Session((*e.session).clone())));
         }
+        self.sync_index_for_keys(st, &touched);
         self.sync_counts(st);
         if removed_any {
             self.bump_membership();
@@ -1277,6 +1460,7 @@ impl Engine {
         }
         let mut st = self.state.write().unwrap();
         let mut pending = Vec::new();
+        let mut touched = Vec::new();
         let mut mutated = false;
         for e in st.sessions.values_mut().filter(|e| e.adapter == adapter && e.archive.is_none()) {
             let next = by_key.get(&e.session.key);
@@ -1290,12 +1474,17 @@ impl Engine {
             }
             e.live_pid = pid;
             e.live_status = status;
-            if e.refresh(now, stale) {
+            let (significant, any_changed) = e.refresh_inner(now, stale);
+            if significant {
                 e.rev = e.rev.wrapping_add(1);
                 pending.push(Pending::Session((*e.session).clone()));
             }
+            if any_changed {
+                touched.push(e.session.key.clone());
+            }
         }
         if mutated {
+            self.sync_index_for_keys(&st, &touched);
             self.sync_counts(&st);
             self.bump_state();
         }
@@ -1331,19 +1520,25 @@ impl Engine {
         }
         let mut st = self.state.write().unwrap();
         let mut pending = Vec::new();
+        let mut touched = Vec::new();
         let mut mutated = false;
         for e in
             st.sessions.values_mut().filter(|e| e.session.status == Status::Work || e.tracker.status == Status::Work)
         {
             if e.would_change(now, stale) {
                 mutated = true;
-                if e.refresh(now, stale) {
+                let (significant, any_changed) = e.refresh_inner(now, stale);
+                if significant {
                     e.rev = e.rev.wrapping_add(1);
                     pending.push(Pending::Session((*e.session).clone()));
+                }
+                if any_changed {
+                    touched.push(e.session.key.clone());
                 }
             }
         }
         if mutated {
+            self.sync_index_for_keys(&st, &touched);
             self.sync_counts(&st);
             self.bump_state();
         }
@@ -1439,7 +1634,7 @@ impl Engine {
             self.sync_counts(&st);
             self.bump_membership();
             self.bump_state();
-            self.refresh_routes(&st);
+            self.rebuild_routes_and_children(&st);
         }
         for i in 0..self.adapters.len() {
             if let Some(list) = self.adapters[i].live() {
@@ -1480,6 +1675,7 @@ impl Engine {
                 Entry {
                     key_arc,
                     rev: base_rev,
+                    content_rev: self.next_content_rev(),
                     model_rev: 0,
                     session: Arc::new(cs.session),
                     tracker_since: cs.tracker.since,
@@ -1627,10 +1823,10 @@ impl Engine {
                         let removable: Vec<PathBuf> =
                             gone.into_iter().filter(|p| !sched.is_live_or_active(p)).collect();
                         if !removable.is_empty() {
-                            let pending = {
+                            let pending = tokio::task::block_in_place(|| {
                                 let mut st = self.state.write().unwrap();
                                 removable.iter().flat_map(|p| self.remove_source(&mut st, p)).collect()
-                            };
+                            });
                             self.publish(pending);
                         }
                         for p in changed {
@@ -1652,7 +1848,7 @@ impl Engine {
                     self.spawn_hot_poll(tx.clone());
                 }
                 _ = tick.tick() => {
-                    let p = self.tick(now_ms());
+                    let p = tokio::task::block_in_place(|| self.tick(now_ms()));
                     self.publish(p);
                 }
                 _ = save.tick() => {
@@ -1866,16 +2062,13 @@ impl Engine {
                     let mut st = self.state.write().unwrap();
                     self.remove_source(&mut st, src)
                 };
-                self.refresh_routes(&self.state.read().unwrap());
                 self.publish(pending);
             }
             ReadOutcome::Skip => {}
             ReadOutcome::Applied(adapter, out) => {
                 let pending = {
                     let mut st = self.state.write().unwrap();
-                    let pending = self.apply(&mut st, adapter, src, out, true, now_ms());
-                    self.refresh_routes(&st);
-                    pending
+                    self.apply(&mut st, adapter, src, out, true, now_ms())
                 };
                 self.publish(pending);
                 self.usage_touch(src);
@@ -1903,14 +2096,13 @@ impl Engine {
     }
 
     async fn process(self: Arc<Self>, src: PathBuf) {
-        let known = self.lookup_source(&src);
         let me = self.clone();
-        let path = src.clone();
-        let outcome = match tokio::task::spawn_blocking(move || me.read_source(&path, known)).await {
-            Ok(outcome) => outcome,
-            Err(err) => ReadOutcome::Error(format!("{}: {err}", src.display()), true),
-        };
-        self.apply_read_outcome(&src, outcome);
+        let _ = tokio::task::spawn_blocking(move || {
+            let known = me.lookup_source(&src);
+            let outcome = me.read_source(&src, known);
+            me.apply_read_outcome(&src, outcome);
+        })
+        .await;
     }
 
     /// Probe liveness off the loop; the result comes back as [`Msg::Probed`].

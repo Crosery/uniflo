@@ -33,6 +33,10 @@ const SCAN_CHUNK: u64 = 4 * 1024 * 1024;
 const MAX_POS_SOURCES: usize = 256;
 /// Maximum distinct event IDs retained per source for rewrite `pos` preservation.
 const MAX_POS_IDS_PER_SOURCE: usize = 4096;
+/// Number of parsed JSONL lines grouped before calling [`LineDecoder::prepare_batch`] in
+/// [`JsonlAdapter::read`] and [`JsonlAdapter::read_all`]. Keeps heap usage flat on multi-GB
+/// transcripts while amortizing sidecar DB lookups to one connection per batch.
+const DECODE_PREFETCH_BATCH_LINES: usize = 256;
 
 /// Native identity of the session a file holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +62,21 @@ pub trait LineDecoder: Send + Sync + 'static {
 
     fn decode(&self, record: &Value, cx: &mut Cx<'_, Self::State>);
 
-    /// Optional budget for presentation-only text while decoding history pages.
+    /// Optional zero-I/O event-count estimate for backward history paging.
+    /// Return `Some(n)` to skip per-line probe decodes during backward scans; return `Some(0)`
+    /// only for records that emit zero events even after [`LineDecoder::finish`]. Decoders that
+    /// buffer fragments across records leave the default `None`.
+    fn estimate_events(&self, _record: &Value) -> Option<usize> {
+        None
+    }
+
+    /// Optional batch pre-fetch hook invoked before decoding a contiguous slice of parsed records
+    /// (`read`, `read_all`, `history`, `history_page`). Harnesses backed by sidecar databases can
+    /// bulk-fetch needed rows in a single connection.
+    fn prepare_batch(&self, _src: &Path, _records: &[&Value]) {}
+
+    /// Deprecated temporary compatibility hook; ignored by `JsonlAdapter` and scheduled for
+    /// removal once downstream adapters drop their overrides.
     fn history_text_budget(&self) -> Option<usize> {
         None
     }
@@ -328,12 +346,35 @@ impl<D: LineDecoder> JsonlAdapter<D> {
         sink.flush_meta();
     }
 
+    fn flush_decoded_batch(&self, batch: &mut Vec<(u64, Value)>, at: At<'_>, state: &mut D::State, sink: &mut Sink) {
+        if batch.is_empty() {
+            return;
+        }
+        let refs: Vec<&Value> = batch.iter().map(|(_, v)| v).collect();
+        self.decoder.prepare_batch(at.src, &refs);
+        for (pos, v) in batch.drain(..) {
+            self.decode_value(&v, at, pos, state, sink);
+        }
+    }
+
     /// Decode every complete line in `buf` (which starts at file offset `base`).
     /// Returns bytes consumed; an unterminated tail is consumed only if it is a full JSON value.
     fn decode_lines(&self, buf: &[u8], base: u64, at: At<'_>, state: &mut D::State, sink: &mut Sink, eof: bool) -> u64 {
         let mut start = 0usize;
+        let mut batch: Vec<(u64, Value)> = Vec::new();
         for nl in memchr::memchr_iter(b'\n', buf) {
-            self.decode_line(&buf[start..nl], base + start as u64, at, state, sink);
+            let line = trim_line(&buf[start..nl]);
+            if !line.is_empty() {
+                match serde_json::from_slice::<Value>(line) {
+                    Ok(v) => {
+                        batch.push((base + start as u64, v));
+                        if batch.len() >= DECODE_PREFETCH_BATCH_LINES {
+                            self.flush_decoded_batch(&mut batch, at, state, sink);
+                        }
+                    }
+                    Err(_) => sink.bad += 1,
+                }
+            }
             start = nl + 1;
         }
         if eof && start < buf.len() {
@@ -341,10 +382,11 @@ impl<D: LineDecoder> JsonlAdapter<D> {
             if rest.first() == Some(&b'{')
                 && let Ok(v) = serde_json::from_slice::<Value>(rest)
             {
-                self.decode_value(&v, at, base + start as u64, state, sink);
+                batch.push((base + start as u64, v));
                 start = buf.len();
             }
         }
+        self.flush_decoded_batch(&mut batch, at, state, sink);
         if start > 0 {
             self.finish(at, base + start as u64, state, sink, false);
         }
@@ -355,17 +397,6 @@ impl<D: LineDecoder> JsonlAdapter<D> {
         let mut cx = Cx { key: at.key, src: at.src, pos, state, sink, n: 0 };
         self.decoder.finish(&mut cx, more);
         sink.flush_meta();
-    }
-
-    fn decode_line(&self, line: &[u8], pos: u64, at: At<'_>, state: &mut D::State, sink: &mut Sink) {
-        let line = trim_line(line);
-        if line.is_empty() {
-            return;
-        }
-        match serde_json::from_slice::<Value>(line) {
-            Ok(v) => self.decode_value(&v, at, pos, state, sink),
-            Err(_) => sink.bad += 1,
-        }
     }
 
     /// Returns (bytes consumed up to, decoder state, bytes actually read).
@@ -396,6 +427,7 @@ impl<D: LineDecoder> JsonlAdapter<D> {
         let mut sink = Sink::default();
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(v) => {
+                self.decoder.prepare_batch(src, &[&v]);
                 let mut state = D::State::default();
                 self.decode_value(&v, At { src, key }, 0, &mut state, &mut sink);
             }
@@ -428,6 +460,134 @@ impl<D: LineDecoder> JsonlAdapter<D> {
             summary: !follow,
             reset: false,
         })
+    }
+    fn read_history(
+        &self,
+        src: &Path,
+        session_id: &str,
+        q: &HistoryQuery,
+        need_more: bool,
+    ) -> Result<(Vec<Event>, Option<u64>)> {
+        let key = session_key(self.info().id, session_id);
+        let limit = q.limit.max(1);
+        if self.decoder.whole_file(src) {
+            let out = self.read_whole(src, None, &key, session_id, 0, 0)?;
+            let mut evs: Vec<Event> = out
+                .batch
+                .items
+                .into_iter()
+                .filter_map(|(_, r)| match r {
+                    Record::Event(e) => Some(e),
+                    _ => None,
+                })
+                .filter(|e| q.before.is_none_or(|b| e.pos.unwrap_or(0) < b))
+                .collect();
+            let skip = evs.len().saturating_sub(limit);
+            let page = evs.split_off(skip);
+            let next_before = if need_more {
+                let first = page.first().and_then(|e| e.pos);
+                let more = first.is_some_and(|pos| pos > 0 && evs.iter().any(|e| e.pos.unwrap_or(0) < pos));
+                first.filter(|_| more)
+            } else {
+                None
+            };
+            return Ok((page, next_before));
+        }
+
+        let mut f = File::open(src)?;
+        let size = f.metadata()?.len();
+        let end = q.before.map_or(size, |b| b.min(size));
+        let mut rev = RevLines::new(&mut f, end);
+        // Newest first. Past `limit`, keep going back until the oldest line can start a page.
+        // Parse each JSON line once and reuse the parsed Value for the forward decode pass.
+        let mut lines: Vec<(u64, Option<Value>)> = Vec::new();
+        let mut estimate = 0usize;
+        let mut boundary_line: Option<(u64, Option<Value>)> = None;
+        while let Some((pos, raw)) = rev.next_line()? {
+            let trimmed = trim_line(&raw);
+            let parsed = if trimmed.is_empty() { None } else { serde_json::from_slice::<Value>(trimmed).ok() };
+            if estimate >= limit {
+                let boundary = match (&parsed, lines.last().and_then(|(_, newer)| newer.as_ref())) {
+                    (Some(prev), Some(newer)) => self.decoder.page_start(prev, newer),
+                    _ => true,
+                };
+                if boundary {
+                    boundary_line = Some((pos, parsed));
+                    break;
+                }
+            }
+            if let Some(v) = &parsed {
+                estimate += match self.decoder.estimate_events(v) {
+                    Some(n) => n,
+                    None => {
+                        // Per line with fresh state; fragments still open at its end are not counted.
+                        let mut probe = Sink::default();
+                        let mut st = D::State::default();
+                        self.decode_value(v, At { src, key: &key }, pos, &mut st, &mut probe);
+                        probe.records.iter().filter(|r| matches!(r, Record::Event(_))).count()
+                    }
+                };
+            }
+            lines.push((pos, parsed));
+        }
+        lines.reverse();
+        let refs: Vec<&Value> = lines.iter().filter_map(|(_, parsed)| parsed.as_ref()).collect();
+        if !refs.is_empty() {
+            self.decoder.prepare_batch(src, &refs);
+        }
+        let mut sink = Sink::default();
+        let mut state = D::State::default();
+        for (pos, parsed) in &lines {
+            if let Some(v) = parsed {
+                self.decode_value(v, At { src, key: &key }, *pos, &mut state, &mut sink);
+            }
+        }
+        self.finish(At { src, key: &key }, end, &mut state, &mut sink, end < size);
+        // A merged message sits at its first fragment though it is emitted when it closes;
+        // ordered by position, the first event's `pos` is where the next older page ends.
+        let mut evs = dedupe_events(sink.records);
+        evs.sort_by_key(|e| e.pos);
+
+        let next_before = if need_more {
+            let first = evs.first().and_then(|e| e.pos);
+            match (first, boundary_line) {
+                (Some(first_pos), Some((b_pos, b_parsed))) if first_pos > 0 => {
+                    let line_has_older_event = |p: u64, parsed: Option<&Value>| -> bool {
+                        let Some(v) = parsed else { return false };
+                        if p >= first_pos {
+                            return false;
+                        }
+                        if let Some(n) = self.decoder.estimate_events(v) {
+                            return n > 0;
+                        }
+                        let mut probe = Sink::default();
+                        let mut st = D::State::default();
+                        self.decode_value(v, At { src, key: &key }, p, &mut st, &mut probe);
+                        // Flush any fragment-buffered record (e.g. Grok/Frag) with `more = true`
+                        // to match a standalone older page ending at `first_pos`.
+                        self.finish(At { src, key: &key }, first_pos, &mut st, &mut probe, true);
+                        probe
+                            .records
+                            .iter()
+                            .any(|r| matches!(r, Record::Event(e) if e.pos.is_none_or(|ep| ep < first_pos)))
+                    };
+                    let mut more = line_has_older_event(b_pos, b_parsed.as_ref());
+                    while !more && let Some((p, raw)) = rev.next_line()? {
+                        let trimmed = trim_line(&raw);
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let parsed = serde_json::from_slice::<Value>(trimmed).ok();
+                        more = line_has_older_event(p, parsed.as_ref());
+                    }
+                    more.then_some(first_pos)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        Ok((evs, next_before))
     }
 }
 
@@ -524,75 +684,11 @@ impl<D: LineDecoder> Adapter for JsonlAdapter<D> {
     }
 
     fn history(&self, src: &Path, session_id: &str, q: &HistoryQuery) -> Result<Vec<Event>> {
-        let key = session_key(self.info().id, session_id);
-        let limit = q.limit.max(1);
-        if self.decoder.whole_file(src) {
-            let out = self.read_whole(src, None, &key, session_id, 0, 0)?;
-            let mut evs: Vec<Event> = out
-                .batch
-                .items
-                .into_iter()
-                .filter_map(|(_, r)| match r {
-                    Record::Event(e) => Some(e),
-                    _ => None,
-                })
-                .filter(|e| q.before.is_none_or(|b| e.pos.unwrap_or(0) < b))
-                .collect();
-            let skip = evs.len().saturating_sub(limit);
-            return Ok(evs.split_off(skip));
-        }
+        self.read_history(src, session_id, q, false).map(|(evs, _)| evs)
+    }
 
-        let mut f = File::open(src)?;
-        let size = f.metadata()?.len();
-        let end = q.before.map_or(size, |b| b.min(size));
-        let mut rev = RevLines::new(&mut f, end);
-        // Newest first. Past `limit`, keep going back until the oldest line can start a page.
-        // Parse each JSON line once and reuse the parsed Value for the forward decode pass.
-        let mut lines: Vec<(u64, Option<Value>)> = Vec::new();
-        let mut estimate = 0usize;
-        while let Some((pos, raw)) = rev.next_line()? {
-            let trimmed = trim_line(&raw);
-            let parsed = if trimmed.is_empty() {
-                None
-            } else {
-                let mut value = serde_json::from_slice::<Value>(trimmed).ok();
-                if let (Some(v), Some(budget)) = (&mut value, self.decoder.history_text_budget()) {
-                    truncate_history_fields(v, budget);
-                }
-                value
-            };
-            if estimate >= limit {
-                let boundary = match (&parsed, lines.last().and_then(|(_, newer)| newer.as_ref())) {
-                    (Some(prev), Some(newer)) => self.decoder.page_start(prev, newer),
-                    _ => true,
-                };
-                if boundary {
-                    break;
-                }
-            }
-            if let Some(v) = &parsed {
-                // Per line with fresh state; fragments still open at its end are not counted.
-                let mut probe = Sink::default();
-                let mut st = D::State::default();
-                self.decode_value(v, At { src, key: &key }, pos, &mut st, &mut probe);
-                estimate += probe.records.iter().filter(|r| matches!(r, Record::Event(_))).count();
-            }
-            lines.push((pos, parsed));
-        }
-        lines.reverse();
-        let mut sink = Sink::default();
-        let mut state = D::State::default();
-        for (pos, parsed) in &lines {
-            if let Some(v) = parsed {
-                self.decode_value(v, At { src, key: &key }, *pos, &mut state, &mut sink);
-            }
-        }
-        self.finish(At { src, key: &key }, end, &mut state, &mut sink, end < size);
-        // A merged message sits at its first fragment though it is emitted when it closes;
-        // ordered by position, the first event's `pos` is where the next older page ends.
-        let mut evs = dedupe_events(sink.records);
-        evs.sort_by_key(|e| e.pos);
-        Ok(evs)
+    fn history_page(&self, src: &Path, session_id: &str, q: &HistoryQuery) -> Result<(Vec<Event>, Option<u64>)> {
+        self.read_history(src, session_id, q, true)
     }
 
     fn read_all(&self, src: &Path, _sessions: &[String], sink: &mut dyn FnMut(&str, Record)) -> Result<Cursor> {
@@ -659,6 +755,7 @@ fn to_state<S: Serialize>(s: &S) -> Value {
     serde_json::to_value(s).unwrap_or(Value::Null)
 }
 
+#[cfg(test)]
 fn truncate_history_fields(v: &mut Value, budget: usize) {
     match v {
         Value::Object(map) => {

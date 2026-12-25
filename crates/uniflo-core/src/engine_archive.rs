@@ -75,6 +75,7 @@ impl Engine {
         let mut e = Entry {
             key_arc,
             rev: self.state_gen.load(Ordering::Relaxed),
+            content_rev: self.next_content_rev(),
             model_rev: 0,
             session: Arc::new(session),
             tracker_since: tracker.since,
@@ -216,9 +217,13 @@ impl Engine {
                     r.ledgers.push((s.clone(), l));
                 }
             }
+            let mut touched: Vec<String> = Vec::with_capacity(archived.len());
             for a in archived {
                 let key = a.session.key.clone();
-                let Some(entry) = self.archived_entry(&store, a) else { continue };
+                let Some(mut entry) = self.archived_entry(&store, a) else { continue };
+                if let Some(old) = st.sessions.get(&key) {
+                    entry.rev = entry.rev.max(old.rev.wrapping_add(1));
+                }
                 let path = store.dir().join(&a.file);
                 if self.opts.usage {
                     let mut l = Ledger::priced(generation);
@@ -235,10 +240,12 @@ impl Engine {
                 if let Some(old) = st.sessions.insert(key.clone(), entry) {
                     r.entries.push(old);
                 }
+                touched.push(key.clone());
                 r.archives.push((key, path));
             }
             u.dirty = true;
             self.note_usage_change(&u);
+            self.sync_index_for_keys(&st, &touched);
             self.sync_counts(&st);
             self.bump_membership();
             self.bump_state();
@@ -257,9 +264,14 @@ impl Engine {
         {
             let mut st = self.state.write().unwrap();
             let mut u = self.usage.write().unwrap();
+            let mut retired_revs: HashMap<String, u64> = HashMap::new();
+            let mut touched: Vec<String> = Vec::with_capacity(r.archives.len() + r.entries.len());
             for (k, path) in &r.archives {
                 u.remove_source(path);
-                st.sessions.remove(k);
+                if let Some(old) = st.sessions.remove(k) {
+                    retired_revs.insert(k.clone(), old.rev);
+                }
+                touched.push(k.clone());
             }
             for (p, l) in r.ledgers {
                 u.put_source(p, l);
@@ -267,11 +279,17 @@ impl Engine {
             for (p, s) in r.sources {
                 st.sources.insert(p, s);
             }
-            for e in r.entries {
+            for mut e in r.entries {
+                if let Some(&rrev) = retired_revs.get(&e.session.key) {
+                    e.rev = e.rev.max(rrev.wrapping_add(1));
+                }
+                e.content_rev = self.next_content_rev();
+                touched.push(e.session.key.clone());
                 st.sessions.insert(e.session.key.clone(), e);
             }
             u.dirty = true;
             self.note_usage_change(&u);
+            self.sync_index_for_keys(&st, &touched);
             self.sync_counts(&st);
             self.bump_membership();
             self.bump_state();
@@ -296,21 +314,25 @@ impl Engine {
             let mut st = self.state.write().unwrap();
             let mut u = self.usage.write().unwrap();
             let above = st.ancestors_of(keys.iter().map(String::as_str));
+            let mut touched: Vec<String> = Vec::new();
             for k in keys {
                 if let Some(e) = st.sessions.get(k).filter(|e| e.archive.is_some()) {
                     if let Some(p) = &e.archive {
                         u.remove_source(p);
                     }
                     st.sessions.remove(k);
+                    touched.push(k.clone());
                     out.push(Pending::Removed(k.clone()));
                 }
             }
             for k in st.recompute_families(&above) {
+                touched.push(k.clone());
                 out.extend(st.sessions.get(&k).map(|e| Pending::Session((*e.session).clone())));
             }
             if !out.is_empty() {
                 u.dirty = true;
                 self.note_usage_change(&u);
+                self.sync_index_for_keys(&st, &touched);
                 self.sync_counts(&st);
                 self.bump_membership();
                 self.bump_state();
@@ -358,7 +380,9 @@ impl Engine {
         // families above, from the sessions as they are now.
         let mut roots = keys.to_vec();
         roots.extend(st.ancestors_of(keys.iter().map(String::as_str)).into_iter().filter(|k| !keys.contains(k)));
-        if !st.recompute_families(&roots).is_empty() {
+        let fam_changed = st.recompute_families(&roots);
+        if !fam_changed.is_empty() {
+            self.sync_index_for_keys(&st, &fam_changed);
             self.bump_state();
         }
         let out: Vec<Pending> =

@@ -48,7 +48,10 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use cache::{CacheKey, CachedBody, NS_EVENTS, NS_SESSIONS, ResponseCache, Singleflight, query_has_relative_time};
+use cache::{
+    CacheKey, CachedBody, NS_EVENTS, NS_SESSIONS, NS_SESSIONS_PARENT, ResponseCache, Singleflight,
+    query_has_relative_time,
+};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use std::convert::Infallible;
@@ -59,9 +62,13 @@ use uniflo_core::util::now_ms;
 use uniflo_core::{Engine, HistoryQuery};
 use uniflo_schema::{Envelope, SCHEMA_VERSION};
 use uniflo_search::fts::Fts;
-use uniflo_search::{Query as SearchQuery, search_refs};
+use uniflo_search::{Filter, Query as SearchQuery, search_refs};
 
 pub const DEFAULT_MAX_TEXT: usize = 32 * 1024;
+/// Threshold above which `/v1/sessions` offloads list filtering/serialization to `spawn_blocking`.
+const INLINE_LIST_LIMIT: usize = 500;
+/// Threshold above which parent-indexed fuzzy queries offload to `spawn_blocking`.
+const INLINE_PARENT_FUZZY_CAP: usize = 128;
 
 #[derive(Clone)]
 struct AppState {
@@ -234,9 +241,11 @@ struct ListParams {
 }
 
 async fn sessions(State(s): State<AppState>, Query(p): Query<ListParams>) -> Response {
-    let q_raw = match (p.q.as_deref(), p.parent.as_deref()) {
-        (Some(q), Some(parent)) if !q.is_empty() => format!("{q} parent:{parent}"),
-        (Some(q), _) => q.to_owned(),
+    let q_part = p.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
+    let parent_part = p.parent.as_deref().map(str::trim).filter(|parent| !parent.is_empty());
+    let q_raw = match (q_part, parent_part) {
+        (Some(q), Some(parent)) => format!("{q} parent:{parent}"),
+        (Some(q), None) => q.to_owned(),
         (None, Some(parent)) => format!("parent:{parent}"),
         (None, None) => String::new(),
     };
@@ -244,6 +253,58 @@ async fn sessions(State(s): State<AppState>, Query(p): Query<ListParams>) -> Res
     let ndjson = p.format.as_deref() == Some("ndjson");
     let cacheable = !query_has_relative_time(&q_raw);
     let key_suffix = format!("{q_raw}\0{limit}\0{ndjson}");
+    let q = SearchQuery::parse(&q_raw, now_ms());
+    let parent_key = q.filters.iter().find_map(|f| match f {
+        Filter::Parent(k) => Some(k.clone()),
+        _ => None,
+    });
+    if let Some(parent_key) = parent_key {
+        if cacheable {
+            let rev = s.engine.parent_rev(&parent_key);
+            let fast_key = CacheKey { ns: NS_SESSIONS_PARENT, gen_tag: (rev, 0, 0), key: key_suffix.clone() };
+            if let Some(hit) = s.cache.get(&fast_key) {
+                return with_seq(&s.engine, hit.into_response());
+            }
+        }
+        let (rev, kids) = s.engine.children_for_parent(&parent_key);
+        let cache_key = CacheKey { ns: NS_SESSIONS_PARENT, gen_tag: (rev, 0, 0), key: key_suffix.clone() };
+        if cacheable && let Some(hit) = s.cache.get(&cache_key) {
+            return with_seq(&s.engine, hit.into_response());
+        }
+        let has_text = !q.text.is_empty();
+        let offload = (has_text && kids.len() > INLINE_PARENT_FUZZY_CAP) || kids.len() > INLINE_LIST_LIMIT;
+        let flight_key = format!("psess:{parent_key}:{rev}:{key_suffix}");
+        let cache = s.cache.clone();
+        let cache_key_save = cache_key.clone();
+        let permits = s.cpu_permits.clone();
+        let res = s
+            .flights
+            .run(flight_key, move || async move {
+                let compute = move || {
+                    let hits = search_refs(&kids, &q, limit);
+                    let list: Vec<_> = hits.iter().map(|h| h.session).collect();
+                    if ndjson { Ok(CachedBody::ndjson(list)) } else { CachedBody::json(&list) }
+                };
+                let out = if offload {
+                    let _permit = permits.acquire_owned().await.ok();
+                    match tokio::task::spawn_blocking(compute).await {
+                        Ok(r) => r,
+                        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+                    }
+                } else {
+                    compute()
+                };
+                if cacheable && let Ok(ref body) = out {
+                    cache.insert(cache_key_save, body.clone());
+                }
+                out
+            })
+            .await;
+        return match res {
+            Ok(body) => with_seq(&s.engine, body.into_response()),
+            Err((code, msg)) => ApiError(code, msg).into_response(),
+        };
+    }
     if cacheable {
         let fast_key = CacheKey { ns: NS_SESSIONS, gen_tag: (s.engine.state_gen(), 0, 0), key: key_suffix.clone() };
         if let Some(hit) = s.cache.get(&fast_key) {
@@ -255,7 +316,6 @@ async fn sessions(State(s): State<AppState>, Query(p): Query<ListParams>) -> Res
     if cacheable && let Some(hit) = s.cache.get(&cache_key) {
         return with_seq(&s.engine, hit.into_response());
     }
-    let q = SearchQuery::parse(&q_raw, now_ms());
     let has_text = !q.text.is_empty();
     let flight_key = format!("sess:{}:{key_suffix}", snap.generation);
     let cache = s.cache.clone();
@@ -269,7 +329,7 @@ async fn sessions(State(s): State<AppState>, Query(p): Query<ListParams>) -> Res
                 let list: Vec<_> = hits.iter().map(|h| h.session).collect();
                 if ndjson { Ok(CachedBody::ndjson(list)) } else { CachedBody::json(&list) }
             };
-            let out = if has_text || limit > 500 {
+            let out = if has_text || limit > INLINE_LIST_LIMIT {
                 let _permit = permits.acquire_owned().await.ok();
                 match tokio::task::spawn_blocking(compute).await {
                     Ok(r) => r,
@@ -332,7 +392,8 @@ async fn events(State(s): State<AppState>, Path(key): Path<String>, Query(p): Qu
     if !oldest && let Some(hit) = s.cache.get(&cache_key) {
         return with_seq(&s.engine, hit.into_response());
     }
-    let flight_key = format!("ev:{key}:{limit}:{:?}:{oldest}:{max}:{ndjson}", p.before);
+    let flight_key =
+        format!("ev:{key}:{}:{}:{}:{limit}:{:?}:{oldest}:{max}:{ndjson}", gen_tag.0, gen_tag.1, gen_tag.2, p.before);
     let engine = s.engine.clone();
     let permits = s.io_permits.clone();
     let cache = s.cache.clone();

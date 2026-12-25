@@ -3,8 +3,8 @@
 //! CLI and REST answer from the same code.
 
 use super::cache::{
-    CacheKey, CachedBody, NS_MODELS, NS_MODELS_ALL, NS_SESSION_USAGE, NS_TRAJECTORY, NS_USAGE, is_relative_time,
-    query_has_relative_time,
+    CacheKey, CachedBody, NS_MODELS, NS_MODELS_ALL, NS_SESSION_USAGE, NS_TRAJECTORY, NS_USAGE, NS_USAGE_ALL,
+    is_relative_time, query_has_relative_time,
 };
 use super::{ApiError, AppState, with_seq};
 use axum::Json;
@@ -78,18 +78,37 @@ fn usage_cacheable(p: &UsageParams) -> bool {
         && !p.q.as_deref().is_some_and(query_has_relative_time)
 }
 
+fn usage_membership_only(p: &UsageParams) -> bool {
+    p.q.as_deref().unwrap_or("").trim().is_empty()
+        && p.under.as_deref().unwrap_or("").trim().is_empty()
+        && matches!(
+            GroupBy::parse(p.group_by.as_deref().unwrap_or("harness")),
+            Ok(GroupBy::Harness
+                | GroupBy::Model
+                | GroupBy::Day
+                | GroupBy::Hour
+                | GroupBy::Weekday
+                | GroupBy::WeekdayHour)
+        )
+}
+
 pub(super) async fn usage(State(s): State<AppState>, Query(p): Query<UsageParams>) -> Response {
-    let gen_tag = (s.engine.state_gen(), s.engine.usage_gen(), s.engine.pricing().generation());
+    let (ns, scope_gen) = if usage_membership_only(&p) {
+        (NS_USAGE_ALL, s.engine.membership_gen())
+    } else {
+        (NS_USAGE, s.engine.state_gen())
+    };
+    let gen_tag = (scope_gen, s.engine.usage_gen(), s.engine.pricing().generation());
     let key_str = format!(
         "{:?}\0{:?}\0{:?}\0{:?}\0{:?}\0{:?}\0{:?}\0{:?}\0{:?}\0{:?}",
         p.group_by, p.q, p.since, p.until, p.tz, p.under, p.depth, p.limit, p.sort, p.model
     );
     let cacheable = usage_cacheable(&p);
-    let cache_key = CacheKey { ns: NS_USAGE, gen_tag, key: key_str.clone() };
+    let cache_key = CacheKey { ns, gen_tag, key: key_str.clone() };
     if cacheable && let Some(hit) = s.cache.get(&cache_key) {
         return with_seq(&s.engine, hit.into_response());
     }
-    let flight_key = format!("usage:{}:{}:{}:{key_str}", gen_tag.0, gen_tag.1, gen_tag.2);
+    let flight_key = format!("usage:{ns}:{}:{}:{}:{key_str}", gen_tag.0, gen_tag.1, gen_tag.2);
     let engine = s.engine.clone();
     let cache = s.cache.clone();
     let permits = s.cpu_permits.clone();

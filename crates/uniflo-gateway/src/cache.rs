@@ -24,12 +24,14 @@ pub(crate) const NS_SEARCH: u8 = 5;
 pub(crate) const NS_TRAJECTORY: u8 = 6;
 pub(crate) const NS_MODELS_ALL: u8 = 7;
 pub(crate) const NS_EVENTS: u8 = 8;
+pub(crate) const NS_SESSIONS_PARENT: u8 = 9;
+pub(crate) const NS_USAGE_ALL: u8 = 10;
 
 const MAX_ENTRIES: usize = 128;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 fn is_per_key_ns(ns: u8) -> bool {
-    matches!(ns, NS_SESSION_USAGE | NS_TRAJECTORY | NS_EVENTS)
+    matches!(ns, NS_SESSION_USAGE | NS_TRAJECTORY | NS_EVENTS | NS_SESSIONS_PARENT)
 }
 
 #[derive(Clone)]
