@@ -320,6 +320,17 @@ struct State {
     sources: HashMap<PathBuf, SourceState>,
 }
 
+#[derive(Clone)]
+struct SessionRoute {
+    adapter: usize,
+    src: PathBuf,
+    id: String,
+    archived: bool,
+    offset: u64,
+    size: u64,
+    mtime_ms: i64,
+}
+
 impl State {
     /// Keys of the sessions above `keys` (nearest first, each once): the ones whose family an
     /// update to `keys` can change.
@@ -567,6 +578,8 @@ pub struct Engine {
     opts: EngineOptions,
     tag: String,
     state: RwLock<State>,
+    /// Small immutable routing mirror used by transcript reads while a large state apply is in progress.
+    routes: RwLock<HashMap<String, SessionRoute>>,
     /// Monotonic generation bumped inside every `state.write()` that mutates sessions/sources.
     state_gen: AtomicU64,
     /// Monotonic generation bumped only when session membership changes (added, removed, archived),
@@ -642,6 +655,7 @@ impl Engine {
             opts,
             tag,
             state: RwLock::new(State::default()),
+            routes: RwLock::new(HashMap::new()),
             state_gen: AtomicU64::new(1),
             membership_gen: AtomicU64::new(1),
             session_count: AtomicUsize::new(0),
@@ -832,6 +846,29 @@ impl Engine {
         self.state.read().unwrap().sessions.get(key).map(|e| e.session.clone())
     }
 
+    pub fn session_exists_fast(&self, key: &str) -> bool {
+        self.routes.read().unwrap().contains_key(key)
+    }
+
+    fn refresh_routes(&self, st: &State) {
+        let mut routes = self.routes.write().unwrap();
+        for (key, entry) in &st.sessions {
+            routes.insert(
+                key.clone(),
+                SessionRoute {
+                    adapter: entry.adapter,
+                    src: entry.src.clone(),
+                    id: entry.session.id.clone(),
+                    archived: entry.archive.is_some(),
+                    offset: st.sources.get(&entry.src).map_or(0, |s| s.cursor.offset),
+                    size: st.sources.get(&entry.src).map_or(0, |s| s.cursor.size),
+                    mtime_ms: st.sources.get(&entry.src).map_or(0, |s| s.cursor.mtime_ms),
+                },
+            );
+        }
+        routes.retain(|key, _| st.sessions.contains_key(key));
+    }
+
     pub fn session(&self, key: &str) -> Option<Session> {
         self.session_arc(key).map(|s| (*s).clone())
     }
@@ -854,10 +891,8 @@ impl Engine {
     /// Per-session transcript cache version. Any transcript/meta mutation bumps `rev`, while
     /// unrelated sessions leave this tag stable so hot event pages remain reusable.
     pub fn session_events_tag(&self, key: &str) -> Option<(u64, u64, u64)> {
-        let st = self.state.read().unwrap();
-        let entry = st.sessions.get(key)?;
-        let cursor = st.sources.get(&entry.src).map(|source| &source.cursor);
-        Some(cursor.map_or((0, 0, 0), |c| (c.offset, c.size, c.mtime_ms.max(0) as u64)))
+        let route = self.routes.read().unwrap().get(key)?.clone();
+        Some((route.offset, route.size, route.mtime_ms.max(0) as u64))
     }
 
     /// Per-session cache version `(entry_rev, kids_rev_sum, pricing_gen)` for `/v1/sessions/{key}/trajectory`.
@@ -908,11 +943,8 @@ impl Engine {
     /// Blocking: reads one history page and whether older events exist (`next_before`),
     /// avoiding a second archive decode or a redundant probe when already at offset 0.
     pub fn history_page(&self, key: &str, q: &HistoryQuery) -> Result<(Vec<Event>, Option<u64>)> {
-        let (adapter, src, id, archived) = {
-            let st = self.state.read().unwrap();
-            let e = st.sessions.get(key).ok_or_else(|| anyhow!("unknown session {key}"))?;
-            (self.adapters[e.adapter].clone(), e.src.clone(), e.session.id.clone(), e.archive.is_some())
-        };
+        let route = self.routes.read().unwrap().get(key).cloned().ok_or_else(|| anyhow!("unknown session {key}"))?;
+        let (adapter, src, id, archived) = (self.adapters[route.adapter].clone(), route.src, route.id, route.archived);
         if archived {
             return Self::archived_history_page(&src, q);
         }
@@ -927,11 +959,8 @@ impl Engine {
 
     /// Blocking: first events of a session in source order, keeping later updates to those ids.
     pub fn oldest(&self, key: &str, limit: usize) -> Result<Vec<Event>> {
-        let (adapter, src, id, archived) = {
-            let st = self.state.read().unwrap();
-            let e = st.sessions.get(key).ok_or_else(|| anyhow!("unknown session {key}"))?;
-            (self.adapters[e.adapter].clone(), e.src.clone(), e.session.id.clone(), e.archive.is_some())
-        };
+        let route = self.routes.read().unwrap().get(key).cloned().ok_or_else(|| anyhow!("unknown session {key}"))?;
+        let (adapter, src, id, archived) = (self.adapters[route.adapter].clone(), route.src, route.id, route.archived);
         let limit = limit.max(1);
         if archived {
             let mut events = Self::archived_history(&src, &HistoryQuery { before: None, limit: usize::MAX / 2 })?;
@@ -1410,6 +1439,7 @@ impl Engine {
             self.sync_counts(&st);
             self.bump_membership();
             self.bump_state();
+            self.refresh_routes(&st);
         }
         for i in 0..self.adapters.len() {
             if let Some(list) = self.adapters[i].live() {
@@ -1834,13 +1864,16 @@ impl Engine {
                     let mut st = self.state.write().unwrap();
                     self.remove_source(&mut st, src)
                 };
+                self.refresh_routes(&self.state.read().unwrap());
                 self.publish(pending);
             }
             ReadOutcome::Skip => {}
             ReadOutcome::Applied(adapter, out) => {
                 let pending = {
                     let mut st = self.state.write().unwrap();
-                    self.apply(&mut st, adapter, src, out, true, now_ms())
+                    let pending = self.apply(&mut st, adapter, src, out, true, now_ms());
+                    self.refresh_routes(&st);
+                    pending
                 };
                 self.publish(pending);
                 self.usage_touch(src);

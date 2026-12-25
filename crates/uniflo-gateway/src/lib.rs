@@ -310,7 +310,7 @@ struct EventParams {
 }
 
 async fn events(State(s): State<AppState>, Path(key): Path<String>, Query(p): Query<EventParams>) -> Response {
-    if s.engine.session_arc(&key).is_none() {
+    if !s.engine.session_exists_fast(&key) {
         return ApiError(StatusCode::NOT_FOUND, format!("unknown session {key}")).into_response();
     }
     if let Some(id) = p.around {
