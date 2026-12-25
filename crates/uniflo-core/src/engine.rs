@@ -1618,7 +1618,9 @@ impl Engine {
                     while let Ok(m) = rx.try_recv() { handle(m); }
 
                     for (src, high_priority, outcome) in done_reads {
-                        self.apply_read_outcome(&src, outcome);
+                        // Applying a large transcript can clone thousands of indexed records.
+                        // Keep that CPU and write-lock hold off the Tokio worker that serves HTTP.
+                        tokio::task::block_in_place(|| self.apply_read_outcome(&src, outcome));
                         sched.finish(&src, high_priority);
                     }
                     for (changed, gone) in rescan_results {
@@ -1639,7 +1641,7 @@ impl Engine {
                     sched.pump(&self, &tx);
 
                     for (i, list) in probed {
-                        let p = self.apply_live(i, list, now_ms());
+                        let p = tokio::task::block_in_place(|| self.apply_live(i, list, now_ms()));
                         self.publish(p);
                     }
                     if rescan { self.spawn_rescan(tx.clone()); }
