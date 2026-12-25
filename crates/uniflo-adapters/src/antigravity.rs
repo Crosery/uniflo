@@ -146,9 +146,9 @@ const LIVE_TTL: Duration = Duration::from_secs(2);
 const CONV_DB_CAP: usize = 256;
 /// Aligned primary-key page size (`idx INTEGER PRIMARY KEY`) read by [`Antigravity::step_from_db`]
 /// on cache miss via `WHERE idx BETWEEN ?1 AND ?2`. Keeps sequential transcript decoding on
-/// multi-hundred-MB `conversations/<id>.db` files to `O(steps / 256)` `open_ro` calls without
+/// multi-hundred-MB `conversations/<id>.db` files to `O(steps / 128)` `open_ro` calls without
 /// touching `step_payload` overflow pages or scanning the full `steps` table.
-const CONV_DB_STEP_WINDOW: i64 = 256;
+const CONV_DB_STEP_WINDOW: i64 = 128;
 /// Byte length of the second-granularity ISO-8601 / RFC3339 prefix (`YYYY-MM-DDTHH:MM:SS` or
 /// `YYYY-MM-DD HH:MM:SS`). Truncating variable-length fractional timestamps to this 19-byte
 /// floor ensures both whole-second (`+00:00` / `Z`) and fractional (`.123456+00:00` / `.123Z`)

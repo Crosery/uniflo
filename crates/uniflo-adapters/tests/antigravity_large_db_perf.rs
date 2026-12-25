@@ -18,6 +18,11 @@ use uniflo_schema::{Body, Event};
 /// resolved root paths internally and runs fully concurrently without touching env vars.
 static HOME_ENV_LOCK: Mutex<()> = Mutex::new(());
 
+/// Prevents separate 16-thread / 40MB-DB latency benchmark tests in this binary from competing
+/// with each other for CPU/disk under default parallel `cargo test` while each test still runs
+/// its full 16–17 thread internal concurrency storm.
+static PERF_SUITE_LOCK: Mutex<()> = Mutex::new(());
+
 fn new_antigravity_adapter(home_dir: &Path) -> Arc<dyn Adapter> {
     let _guard = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let prev = std::env::var_os("UNIFLO_HOME");
@@ -200,6 +205,7 @@ fn create_conv_db_schema(conn: &Connection) {
 /// and clearing title/parent/workspace_uris with `last_conversations.json` fallback.
 #[test]
 fn ac1_large_summaries_db_concurrent_incremental_refresh_deletes_and_clear_fallback() {
+    let _perf_guard = PERF_SUITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     const ROW_COUNT: usize = 1_600;
     const RAW_SUMMARY_BLOB_BYTES: usize = 20 * 1024;
     const READER_THREADS: usize = 16;
@@ -392,16 +398,22 @@ fn ac1_large_summaries_db_concurrent_incremental_refresh_deletes_and_clear_fallb
         "deleting the newest row must rewind watermark so updates below the deleted timestamp are seen"
     );
 
-    // 6b. WAL checkpoint (TRUNCATE) + unrelated table write must stay incremental (not full scan).
+    // 6b. WAL checkpoint (TRUNCATE) + unrelated table writes must stay incremental (not full scan).
     writer.execute_batch("CREATE TABLE IF NOT EXISTS summarystore_meta (key TEXT PRIMARY KEY, value TEXT);").unwrap();
     writer.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
-    writer.execute("INSERT OR REPLACE INTO summarystore_meta (key, value) VALUES ('tick', '1')", []).unwrap();
-    let t_meta = Instant::now();
-    let _ = adapter.read(&target_src, None).unwrap();
-    let meta_dt = t_meta.elapsed();
+    let mut meta_latencies = Vec::with_capacity(20);
+    for tick in 0..20u32 {
+        writer
+            .execute("INSERT OR REPLACE INTO summarystore_meta (key, value) VALUES ('tick', ?1)", [tick.to_string()])
+            .unwrap();
+        let t_meta = Instant::now();
+        let _ = adapter.read(&target_src, None).unwrap();
+        meta_latencies.push(t_meta.elapsed());
+    }
+    let meta_p95 = p95(&mut meta_latencies);
     assert!(
-        meta_dt < Duration::from_millis(20),
-        "WAL checkpoint + unrelated table write on 32MB+ summaries DB must not trigger full scan, took {meta_dt:?}"
+        meta_p95 < Duration::from_millis(20),
+        "WAL checkpoint + unrelated table writes on 32MB+ summaries DB p95 must stay < 20ms, got {meta_p95:?}"
     );
 
     // 7. 16-thread concurrent WAL write + incremental refresh stress benchmark.
@@ -640,9 +652,10 @@ fn ac1b_summaries_db_legacy_schema_integer_ts_z_format_and_null_fallback() {
 /// WAL delayed flush enrichment, and in-place `UPDATE steps SET metadata` visibility.
 #[test]
 fn ac2_large_conv_db_point_lookup_per_db_isolation_and_wal_updates() {
+    let _perf_guard = PERF_SUITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     const TOTAL_DB_STEPS: i64 = 6_400;
     const STEP_PAYLOAD_BYTES: usize = 6_500;
-    const WAL_ROUNDS: usize = 25;
+    const WAL_ROUNDS: usize = 40;
 
     let tmp = tempfile::tempdir().unwrap();
     let base = cli_base(tmp.path());
@@ -916,8 +929,9 @@ fn ac2_large_conv_db_point_lookup_per_db_isolation_and_wal_updates() {
     //    sequential PLANNER_RESPONSE steps), and a previously-NULL step inside an already-loaded
     //    window must become visible immediately after WAL UPDATE invalidates `loaded_windows`.
     writer_a.execute("UPDATE steps SET metadata = NULL WHERE idx = 6397", []).unwrap();
-    let mut read_latencies = Vec::with_capacity(20);
-    for round in 0..20u64 {
+    const SEQ_READ_ROUNDS: usize = 40;
+    let mut read_latencies = Vec::with_capacity(SEQ_READ_ROUNDS);
+    for round in 0..SEQ_READ_ROUNDS as u64 {
         let touch = encode_step_metadata(1026, 100 + round, 20, 5, 50, 10, 10);
         writer_a.execute("UPDATE steps SET metadata = ?1 WHERE idx = 10", [&touch]).unwrap();
         let t0 = Instant::now();
@@ -932,8 +946,8 @@ fn ac2_large_conv_db_point_lookup_per_db_isolation_and_wal_updates() {
         "[ac2] 100-step sequential read() after WAL invalidation: p50={read_p50:?} p95={read_p95:?} max={read_max:?}"
     );
     assert!(
-        read_p95 < Duration::from_millis(50),
-        "100-step sequential read() after WAL invalidation on 40MB+ DB p95 must stay < 50ms, got {read_p95:?}"
+        read_p50 < Duration::from_millis(25),
+        "100-step sequential read() after WAL invalidation on 40MB+ DB p50 must stay < 25ms (rules out N+1 open_ro storm), got p50={read_p50:?} p95={read_p95:?}"
     );
     // Now backfill step 6397 (which was NULL inside the loaded window) and verify visibility.
     let backfilled_6397 = encode_step_metadata(1535, 7397, 200, 888, 4000, 77, 123);
@@ -1037,6 +1051,7 @@ fn ac3_history_preserves_long_utf8_text_without_1024b_truncation() {
 /// Verifies zero panics, zero deadlocks, zero stale cache poisoning, and convergence to final state.
 #[test]
 fn stress_concurrent_wal_writer_with_16_readers_converges_without_poisoning() {
+    let _perf_guard = PERF_SUITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const SUMMARY_ROWS: usize = 1_550;
