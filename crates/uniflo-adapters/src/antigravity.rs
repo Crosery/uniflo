@@ -121,6 +121,9 @@ struct ConvDbMeta {
     cwd_loaded: bool,
     /// Step indices already confirmed absent or lacking parseable metadata for `sig`.
     missing_steps: HashSet<i64>,
+    /// Aligned [`CONV_DB_STEP_WINDOW`] page indices (`step / CONV_DB_STEP_WINDOW`) already
+    /// loaded for `sig`, so absent steps inside a loaded page do not trigger extra `open_ro`s.
+    loaded_windows: HashSet<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -141,6 +144,11 @@ struct DbUsage {
 const PROC_TTL: Duration = Duration::from_secs(3);
 const LIVE_TTL: Duration = Duration::from_secs(2);
 const CONV_DB_CAP: usize = 256;
+/// Aligned primary-key page size (`idx INTEGER PRIMARY KEY`) read by [`Antigravity::step_from_db`]
+/// on cache miss via `WHERE idx BETWEEN ?1 AND ?2`. Keeps sequential transcript decoding on
+/// multi-hundred-MB `conversations/<id>.db` files to `O(steps / 256)` `open_ro` calls without
+/// touching `step_payload` overflow pages or scanning the full `steps` table.
+const CONV_DB_STEP_WINDOW: i64 = 256;
 /// Byte length of the second-granularity ISO-8601 / RFC3339 prefix (`YYYY-MM-DDTHH:MM:SS` or
 /// `YYYY-MM-DD HH:MM:SS`). Truncating variable-length fractional timestamps to this 19-byte
 /// floor ensures both whole-second (`+00:00` / `Z`) and fractional (`.123456+00:00` / `.123Z`)
@@ -312,36 +320,36 @@ impl Antigravity {
     /// lightweight `SELECT data FROM trajectory_metadata_blob LIMIT 1` query (never scans
     /// `steps`). Preserves any per-step entries already cached for the same signature.
     fn conv_db(&self, cdb: &Path) -> Arc<ConvDb> {
-        let sig = file_sig(&[cdb.to_path_buf(), wal_of(cdb)]);
+        let sig = db_file_sig(cdb);
         {
             let dbs = self.conv_dbs.read().unwrap_or_else(|e| e.into_inner());
             if let Some((prev, db)) = dbs.get(cdb)
-                && *prev == sig
+                && prev.as_slice() == sig.as_slice()
                 && (db.cwd.is_some()
                     || self
                         .conv_db_meta
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
                         .get(cdb)
-                        .is_some_and(|m| m.sig == sig && m.cwd_loaded))
+                        .is_some_and(|m| m.sig.as_slice() == sig.as_slice() && m.cwd_loaded))
             {
                 return db.clone();
             }
         }
         let db_lock = self.conv_db_lock(cdb);
         let _flight = db_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let sig = file_sig(&[cdb.to_path_buf(), wal_of(cdb)]);
+        let sig = db_file_sig(cdb);
         {
             let dbs = self.conv_dbs.read().unwrap_or_else(|e| e.into_inner());
             if let Some((prev, db)) = dbs.get(cdb)
-                && *prev == sig
+                && prev.as_slice() == sig.as_slice()
                 && (db.cwd.is_some()
                     || self
                         .conv_db_meta
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
                         .get(cdb)
-                        .is_some_and(|m| m.sig == sig && m.cwd_loaded))
+                        .is_some_and(|m| m.sig.as_slice() == sig.as_slice() && m.cwd_loaded))
             {
                 return db.clone();
             }
@@ -355,26 +363,40 @@ impl Antigravity {
                 .map(|(_, db)| db.clone())
                 .unwrap_or_else(|| Arc::new(ConvDb::default()));
         };
+        let sig_vec = sig.to_vec();
         let mut dbs = self.conv_dbs.write().unwrap_or_else(|e| e.into_inner());
         let mut metas = self.conv_db_meta.write().unwrap_or_else(|e| e.into_inner());
         if dbs.len() >= CONV_DB_CAP && !dbs.contains_key(cdb) {
             dbs.clear();
             metas.clear();
         }
-        if dbs.get(cdb).is_some_and(|(prev, _)| *prev == sig) {
+        if dbs.get(cdb).is_some_and(|(prev, _)| prev.as_slice() == sig.as_slice()) {
             let (_, existing) = dbs.get_mut(cdb).unwrap();
             Arc::make_mut(existing).cwd = cwd;
             let meta = metas.entry(cdb.to_path_buf()).or_default();
-            if meta.sig != sig {
-                *meta = ConvDbMeta { sig, cwd_loaded: true, missing_steps: HashSet::new() };
+            if meta.sig.as_slice() != sig.as_slice() {
+                *meta = ConvDbMeta {
+                    sig: sig_vec,
+                    cwd_loaded: true,
+                    missing_steps: HashSet::new(),
+                    loaded_windows: HashSet::new(),
+                };
             } else {
                 meta.cwd_loaded = true;
             }
             existing.clone()
         } else {
             let arc = Arc::new(ConvDb { cwd, steps: HashMap::new() });
-            dbs.insert(cdb.to_path_buf(), (sig.clone(), arc.clone()));
-            metas.insert(cdb.to_path_buf(), ConvDbMeta { sig, cwd_loaded: true, missing_steps: HashSet::new() });
+            dbs.insert(cdb.to_path_buf(), (sig_vec.clone(), arc.clone()));
+            metas.insert(
+                cdb.to_path_buf(),
+                ConvDbMeta {
+                    sig: sig_vec,
+                    cwd_loaded: true,
+                    missing_steps: HashSet::new(),
+                    loaded_windows: HashSet::new(),
+                },
+            );
             arc
         }
     }
@@ -391,33 +413,32 @@ impl Antigravity {
         if steps.iter().all(|&s| s < 0) {
             return Arc::new(ConvDb::default());
         }
-        let sig = file_sig(&[cdb.to_path_buf(), wal_of(cdb)]);
+        let sig = db_file_sig(cdb);
         {
             let dbs = self.conv_dbs.read().unwrap_or_else(|e| e.into_inner());
             if let Some((prev, db)) = dbs.get(cdb)
-                && *prev == sig
+                && prev.as_slice() == sig.as_slice()
             {
                 let metas = self.conv_db_meta.read().unwrap_or_else(|e| e.into_inner());
-                let missing = metas.get(cdb).filter(|m| m.sig == sig).map(|m| &m.missing_steps);
-                if steps.iter().all(|&s| s < 0 || db.steps.contains_key(&s) || missing.is_some_and(|m| m.contains(&s)))
-                {
+                let meta = metas.get(cdb).filter(|m| m.sig.as_slice() == sig.as_slice());
+                if steps.iter().all(|&s| s < 0 || step_known(db, meta, s)) {
                     return db.clone();
                 }
             }
         }
         let db_lock = self.conv_db_lock(cdb);
         let _flight = db_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let sig = file_sig(&[cdb.to_path_buf(), wal_of(cdb)]);
+        let sig = db_file_sig(cdb);
         let mut to_fetch = Vec::new();
         {
             let dbs = self.conv_dbs.read().unwrap_or_else(|e| e.into_inner());
             if let Some((prev, db)) = dbs.get(cdb)
-                && *prev == sig
+                && prev.as_slice() == sig.as_slice()
             {
                 let metas = self.conv_db_meta.read().unwrap_or_else(|e| e.into_inner());
-                let missing = metas.get(cdb).filter(|m| m.sig == sig).map(|m| &m.missing_steps);
+                let meta = metas.get(cdb).filter(|m| m.sig.as_slice() == sig.as_slice());
                 for &s in steps {
-                    if s >= 0 && !db.steps.contains_key(&s) && !missing.is_some_and(|m| m.contains(&s)) {
+                    if s >= 0 && !step_known(db, meta, s) {
                         to_fetch.push(s);
                     }
                 }
@@ -432,21 +453,33 @@ impl Antigravity {
         to_fetch.dedup();
 
         let Ok(fetched) = load_conv_db_steps(cdb, &to_fetch) else {
-            return Arc::new(ConvDb::default());
+            return self
+                .conv_dbs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(cdb)
+                .map(|(_, db)| db.clone())
+                .unwrap_or_else(|| Arc::new(ConvDb::default()));
         };
 
+        let sig_vec = sig.to_vec();
         let mut dbs = self.conv_dbs.write().unwrap_or_else(|e| e.into_inner());
         let mut metas = self.conv_db_meta.write().unwrap_or_else(|e| e.into_inner());
         if dbs.len() >= CONV_DB_CAP && !dbs.contains_key(cdb) {
             dbs.clear();
             metas.clear();
         }
-        if dbs.get(cdb).is_some_and(|(prev, _)| *prev == sig) {
+        if dbs.get(cdb).is_some_and(|(prev, _)| prev.as_slice() == sig.as_slice()) {
             let (_, existing) = dbs.get_mut(cdb).unwrap();
             let db = Arc::make_mut(existing);
             let meta = metas.entry(cdb.to_path_buf()).or_default();
-            if meta.sig != sig {
-                *meta = ConvDbMeta { sig, cwd_loaded: db.cwd.is_some(), missing_steps: HashSet::new() };
+            if meta.sig.as_slice() != sig.as_slice() {
+                *meta = ConvDbMeta {
+                    sig: sig_vec,
+                    cwd_loaded: db.cwd.is_some(),
+                    missing_steps: HashSet::new(),
+                    loaded_windows: HashSet::new(),
+                };
             }
             for (idx, step_opt) in fetched {
                 match step_opt {
@@ -474,8 +507,101 @@ impl Antigravity {
                 }
             }
             let arc = Arc::new(ConvDb { cwd: None, steps: steps_map });
-            dbs.insert(cdb.to_path_buf(), (sig.clone(), arc.clone()));
-            metas.insert(cdb.to_path_buf(), ConvDbMeta { sig, cwd_loaded: false, missing_steps });
+            dbs.insert(cdb.to_path_buf(), (sig_vec.clone(), arc.clone()));
+            metas.insert(
+                cdb.to_path_buf(),
+                ConvDbMeta { sig: sig_vec, cwd_loaded: false, missing_steps, loaded_windows: HashSet::new() },
+            );
+            arc
+        }
+    }
+
+    /// Load the aligned [`CONV_DB_STEP_WINDOW`] primary-key page containing `step` in a single
+    /// `open_ro` call, amortizing sequential `step_from_db` decoding across contiguous steps.
+    /// Also piggybacks the lightweight `trajectory_metadata_blob LIMIT 1` read when `cwd` is not
+    /// yet cached for this signature so `WithSidecars::finish` avoids a separate `open_ro`.
+    fn load_step_window_at(&self, cdb: &Path, step: i64) -> Arc<ConvDb> {
+        let window_id = step / CONV_DB_STEP_WINDOW;
+        let db_lock = self.conv_db_lock(cdb);
+        let _flight = db_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let sig = db_file_sig(cdb);
+        let need_cwd;
+        {
+            let dbs = self.conv_dbs.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((prev, db)) = dbs.get(cdb)
+                && prev.as_slice() == sig.as_slice()
+            {
+                let metas = self.conv_db_meta.read().unwrap_or_else(|e| e.into_inner());
+                let meta = metas.get(cdb).filter(|m| m.sig.as_slice() == sig.as_slice());
+                if step_known(db, meta, step) {
+                    return db.clone();
+                }
+                need_cwd = db.cwd.is_none() && !meta.is_some_and(|m| m.cwd_loaded);
+            } else {
+                need_cwd = true;
+            }
+        }
+        let lo = window_id.saturating_mul(CONV_DB_STEP_WINDOW);
+        let hi = lo.saturating_add(CONV_DB_STEP_WINDOW - 1);
+        let Ok(LoadedStepWindow { cwd: loaded_cwd, steps: fetched }) = load_conv_db_step_window(cdb, lo, hi, need_cwd)
+        else {
+            return self
+                .conv_dbs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(cdb)
+                .map(|(_, db)| db.clone())
+                .unwrap_or_else(|| Arc::new(ConvDb::default()));
+        };
+
+        let sig_vec = sig.to_vec();
+        let mut dbs = self.conv_dbs.write().unwrap_or_else(|e| e.into_inner());
+        let mut metas = self.conv_db_meta.write().unwrap_or_else(|e| e.into_inner());
+        if dbs.len() >= CONV_DB_CAP && !dbs.contains_key(cdb) {
+            dbs.clear();
+            metas.clear();
+        }
+        if dbs.get(cdb).is_some_and(|(prev, _)| prev.as_slice() == sig.as_slice()) {
+            let (_, existing) = dbs.get_mut(cdb).unwrap();
+            let db = Arc::make_mut(existing);
+            let meta = metas.entry(cdb.to_path_buf()).or_default();
+            if meta.sig.as_slice() != sig.as_slice() {
+                *meta = ConvDbMeta {
+                    sig: sig_vec,
+                    cwd_loaded: db.cwd.is_some(),
+                    missing_steps: HashSet::new(),
+                    loaded_windows: HashSet::new(),
+                };
+            }
+            if let Some(cwd) = loaded_cwd {
+                if db.cwd.is_none() {
+                    db.cwd = cwd;
+                }
+                meta.cwd_loaded = true;
+            }
+            for (idx, step_val) in fetched {
+                db.steps.insert(idx, step_val);
+                meta.missing_steps.remove(&idx);
+            }
+            meta.loaded_windows.insert(window_id);
+            existing.clone()
+        } else {
+            let mut steps_map = HashMap::with_capacity(fetched.len());
+            for (idx, step_val) in fetched {
+                steps_map.insert(idx, step_val);
+            }
+            let mut loaded_windows = HashSet::new();
+            loaded_windows.insert(window_id);
+            let (cwd, cwd_loaded) = match loaded_cwd {
+                Some(c) => (c, true),
+                None => (None, false),
+            };
+            let arc = Arc::new(ConvDb { cwd, steps: steps_map });
+            dbs.insert(cdb.to_path_buf(), (sig_vec.clone(), arc.clone()));
+            metas.insert(
+                cdb.to_path_buf(),
+                ConvDbMeta { sig: sig_vec, cwd_loaded, missing_steps: HashSet::new(), loaded_windows },
+            );
             arc
         }
     }
@@ -486,22 +612,25 @@ impl Antigravity {
         }
         let (base, id) = base_and_id(src)?;
         let cdb = base.join("conversations").join(format!("{id}.db"));
-        let sig = file_sig(&[cdb.clone(), wal_of(&cdb)]);
+        let sig = db_file_sig(&cdb);
         {
             let dbs = self.conv_dbs.read().unwrap_or_else(|e| e.into_inner());
             if let Some((prev, db)) = dbs.get(&cdb)
-                && *prev == sig
+                && prev.as_slice() == sig.as_slice()
             {
                 if let Some(found) = db.steps.get(&step) {
                     return Some(found.clone());
                 }
                 let metas = self.conv_db_meta.read().unwrap_or_else(|e| e.into_inner());
-                if metas.get(&cdb).is_some_and(|m| m.sig == sig && m.missing_steps.contains(&step)) {
+                if metas.get(&cdb).is_some_and(|m| {
+                    m.sig.as_slice() == sig.as_slice()
+                        && (m.missing_steps.contains(&step) || m.loaded_windows.contains(&(step / CONV_DB_STEP_WINDOW)))
+                }) {
                     return None;
                 }
             }
         }
-        self.prefetch_steps_at(&cdb, &[step]).steps.get(&step).cloned()
+        self.load_step_window_at(&cdb, step).steps.get(&step).cloned()
     }
 
     fn resolve_step(&self, src: &Path, step: i64, v: &Value, need_db: bool) -> (Option<String>, Option<DbStep>) {
@@ -1513,17 +1642,75 @@ fn is_sqlite_transient(err: &rusqlite::Error) -> bool {
     )
 }
 
-fn load_conv_db_cwd(path: &Path) -> Result<Option<String>, ()> {
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let conn = open_ro(path).map_err(|_| ())?;
+fn db_file_sig(cdb: &Path) -> [(i64, u64); 2] {
+    let wal = wal_of(cdb);
+    let stat = |p: &Path| std::fs::metadata(p).map_or((0, 0), |m| (file_mtime_ms(&m), m.len()));
+    [stat(cdb), stat(&wal)]
+}
+
+fn query_conv_db_cwd(conn: &rusqlite::Connection) -> Result<Option<String>, ()> {
     match conn.query_row("SELECT data FROM trajectory_metadata_blob LIMIT 1", [], |r| r.get::<_, Vec<u8>>(0)) {
         Ok(data) => Ok(extract_file_uri(&data)),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(err) if is_sqlite_transient(&err) => Err(()),
         Err(_) => Ok(None),
     }
+}
+
+fn load_conv_db_cwd(path: &Path) -> Result<Option<String>, ()> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let conn = open_ro(path).map_err(|_| ())?;
+    query_conv_db_cwd(&conn)
+}
+
+fn step_known(db: &ConvDb, meta: Option<&ConvDbMeta>, step: i64) -> bool {
+    db.steps.contains_key(&step)
+        || meta.is_some_and(|m| {
+            m.missing_steps.contains(&step) || m.loaded_windows.contains(&(step / CONV_DB_STEP_WINDOW))
+        })
+}
+
+struct LoadedStepWindow {
+    /// `Some(cwd)` when `trajectory_metadata_blob` was queried during this open.
+    cwd: Option<Option<String>>,
+    steps: Vec<(i64, DbStep)>,
+}
+
+fn load_conv_db_step_window(path: &Path, lo: i64, hi: i64, load_cwd: bool) -> Result<LoadedStepWindow, ()> {
+    if !path.is_file() {
+        return Ok(LoadedStepWindow { cwd: load_cwd.then_some(None), steps: Vec::new() });
+    }
+    let conn = open_ro(path).map_err(|_| ())?;
+    let cwd = if load_cwd { Some(query_conv_db_cwd(&conn)?) } else { None };
+    let mut st =
+        match conn.prepare("SELECT idx, metadata FROM steps WHERE idx BETWEEN ?1 AND ?2 AND metadata IS NOT NULL") {
+            Ok(st) => st,
+            Err(err) if is_sqlite_transient(&err) => return Err(()),
+            Err(_) => return Ok(LoadedStepWindow { cwd, steps: Vec::new() }),
+        };
+    let mut rows = match st.query([lo, hi]) {
+        Ok(r) => r,
+        Err(err) if is_sqlite_transient(&err) => return Err(()),
+        Err(_) => return Ok(LoadedStepWindow { cwd, steps: Vec::new() }),
+    };
+    let mut out = Vec::new();
+    loop {
+        match rows.next() {
+            Ok(Some(r)) => {
+                if let (Ok(idx), Ok(blob)) = (r.get::<_, i64>(0), r.get::<_, Vec<u8>>(1))
+                    && let Some(step) = parse_step_metadata(&blob)
+                {
+                    out.push((idx, step));
+                }
+            }
+            Ok(None) => break,
+            Err(err) if is_sqlite_transient(&err) => return Err(()),
+            Err(_) => break,
+        }
+    }
+    Ok(LoadedStepWindow { cwd, steps: out })
 }
 
 fn load_conv_db_steps(path: &Path, indices: &[i64]) -> Result<Vec<(i64, Option<DbStep>)>, ()> {

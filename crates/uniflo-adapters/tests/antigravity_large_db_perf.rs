@@ -452,6 +452,9 @@ fn ac1_large_summaries_db_concurrent_incremental_refresh_deletes_and_clear_fallb
         cursor = next_cursor.unwrap();
     }
     let p95_dt = p95(&mut round_latencies);
+    let p50_dt = round_latencies[round_latencies.len() / 2];
+    let max_dt = *round_latencies.last().unwrap();
+    eprintln!("[ac1] summaries 32MB+ 16-thread incremental: p50={p50_dt:?} p95={p95_dt:?} max={max_dt:?}");
     assert!(
         p95_dt < Duration::from_millis(20),
         "16-thread concurrent incremental summary refresh on 32MB+ DB p95 must be < 20ms, got {p95_dt:?}"
@@ -639,7 +642,7 @@ fn ac1b_summaries_db_legacy_schema_integer_ts_z_format_and_null_fallback() {
 fn ac2_large_conv_db_point_lookup_per_db_isolation_and_wal_updates() {
     const TOTAL_DB_STEPS: i64 = 6_400;
     const STEP_PAYLOAD_BYTES: usize = 6_500;
-    const WAL_ROUNDS: usize = 16;
+    const WAL_ROUNDS: usize = 25;
 
     let tmp = tempfile::tempdir().unwrap();
     let base = cli_base(tmp.path());
@@ -756,6 +759,11 @@ fn ac2_large_conv_db_point_lookup_per_db_isolation_and_wal_updates() {
         );
     }
     let p95_hist = p95(&mut hist_latencies);
+    let p50_hist = hist_latencies[hist_latencies.len() / 2];
+    let max_hist = *hist_latencies.last().unwrap();
+    eprintln!(
+        "[ac2] cold_read={cwd_dt:?} history(limit=60) 40MB+ WAL: p50={p50_hist:?} p95={p95_hist:?} max={max_hist:?}"
+    );
     assert!(
         p95_hist < Duration::from_millis(50),
         "history(limit=60) on 40MB+ WAL conv DB p95 must be < 50ms, got {p95_hist:?}"
@@ -902,6 +910,41 @@ fn ac2_large_conv_db_point_lookup_per_db_isolation_and_wal_updates() {
     assert_eq!(merge_meta(&ro_out.batch.items, "readonly-c").cwd.as_deref(), Some("/work/ro-c"));
     assert!(!base.join("conversations/readonly-c.db-wal").exists(), "open_ro must not create -wal");
     assert!(!base.join("conversations/readonly-c.db-shm").exists(), "open_ro must not create -shm");
+
+    // 6. Regression: repeated full-window sequential `read(&src_a, None)` after WAL sig invalidation
+    //    must amortize `step_from_db` across aligned PK windows (no N+1 `open_ro` storm across 100
+    //    sequential PLANNER_RESPONSE steps), and a previously-NULL step inside an already-loaded
+    //    window must become visible immediately after WAL UPDATE invalidates `loaded_windows`.
+    writer_a.execute("UPDATE steps SET metadata = NULL WHERE idx = 6397", []).unwrap();
+    let mut read_latencies = Vec::with_capacity(20);
+    for round in 0..20u64 {
+        let touch = encode_step_metadata(1026, 100 + round, 20, 5, 50, 10, 10);
+        writer_a.execute("UPDATE steps SET metadata = ?1 WHERE idx = 10", [&touch]).unwrap();
+        let t0 = Instant::now();
+        let out = adapter.read(&src_a, None).unwrap();
+        read_latencies.push(t0.elapsed());
+        assert_eq!(merge_meta(&out.batch.items, "big-a").cwd.as_deref(), Some("/work/big-a"));
+    }
+    let read_p95 = p95(&mut read_latencies);
+    let read_p50 = read_latencies[read_latencies.len() / 2];
+    let read_max = *read_latencies.last().unwrap();
+    eprintln!(
+        "[ac2] 100-step sequential read() after WAL invalidation: p50={read_p50:?} p95={read_p95:?} max={read_max:?}"
+    );
+    assert!(
+        read_p95 < Duration::from_millis(50),
+        "100-step sequential read() after WAL invalidation on 40MB+ DB p95 must stay < 50ms, got {read_p95:?}"
+    );
+    // Now backfill step 6397 (which was NULL inside the loaded window) and verify visibility.
+    let backfilled_6397 = encode_step_metadata(1535, 7397, 200, 888, 4000, 77, 123);
+    writer_a.execute("UPDATE steps SET metadata = ?1 WHERE idx = 6397", [&backfilled_6397]).unwrap();
+    let evs_after = adapter.history(&src_a, "big-a", &HistoryQuery { before: None, limit: 60 }).unwrap();
+    let u_6397 = evs_after.iter().find(|e| e.id == "s6397:u").expect("step 6397 usage");
+    assert!(
+        matches!(&u_6397.body, Body::Usage(u) if u.cache_write == 888 && u.reasoning == 77),
+        "WAL UPDATE on previously-NULL step inside loaded window must invalidate window cache: {:?}",
+        u_6397.body
+    );
 }
 
 /// AC-3: Removal of `Antigravity::history_text_budget()` 1024B pre-truncation —
@@ -1129,6 +1172,8 @@ fn stress_concurrent_wal_writer_with_16_readers_converges_without_poisoning() {
         std::thread::spawn(move || {
             let sw = Connection::open(&sdb).unwrap();
             let cw = Connection::open(&cdb).unwrap();
+            sw.execute_batch("PRAGMA synchronous = NORMAL;").unwrap();
+            cw.execute_batch("PRAGMA synchronous = NORMAL;").unwrap();
             sw.busy_timeout(Duration::from_secs(5)).unwrap();
             cw.busy_timeout(Duration::from_secs(5)).unwrap();
             b.wait();
