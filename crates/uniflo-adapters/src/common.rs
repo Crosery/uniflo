@@ -75,6 +75,22 @@ pub trait Sidecar: LineDecoder {
     /// Records derived from the siblings after a read of `src`. Called only once the session
     /// has events: a shell without conversation stays unlisted.
     fn sidecar(&self, src: &Path, state: &mut Self::State) -> Vec<Record>;
+    /// Compute the current sidecar signature and, when `prev_sig` is `None` or differs from
+    /// that signature, produce sidecar records from the same consistent snapshot.
+    ///
+    /// Defaults to calling [`Sidecar::sidecar_sig`] then [`Sidecar::sidecar`] so adapters
+    /// without shared-DB sidecars require no override.
+    fn sidecar_if_changed(
+        &self,
+        src: &Path,
+        prev_sig: Option<&[(i64, u64)]>,
+        state: &mut Self::State,
+    ) -> (FileSig, Vec<Record>) {
+        let sig = self.sidecar_sig(src);
+        let records =
+            if prev_sig.is_none_or(|prev| prev != sig.as_slice()) { self.sidecar(src, state) } else { Vec::new() };
+        (sig, records)
+    }
 }
 
 pub struct WithSidecars<D: Sidecar> {
@@ -162,14 +178,19 @@ impl<D: Sidecar> WithSidecars<D> {
         emit: Option<&[(i64, u64)]>,
         push: &mut dyn FnMut(&str, Record),
     ) {
-        let sig = self.inner.decoder.sidecar_sig(src);
         let mut st: D::State = serde_json::from_value(cursor.state.clone()).unwrap_or_default();
-        if content && emit.is_none_or(|prev| prev != sig.as_slice()) {
-            let id = self.inner.decoder.identify(src).map(|s| s.id).unwrap_or_default();
-            for r in self.inner.decoder.sidecar(src, &mut st) {
-                push(&id, r);
+        let sig = if content {
+            let (sig, records) = self.inner.decoder.sidecar_if_changed(src, emit, &mut st);
+            if !records.is_empty() {
+                let id = self.inner.decoder.identify(src).map(|s| s.id).unwrap_or_default();
+                for r in records {
+                    push(&id, r);
+                }
             }
-        }
+            sig
+        } else {
+            self.inner.decoder.sidecar_sig(src)
+        };
         let d = serde_json::to_value(&st).unwrap_or(Value::Null);
         cursor.state = serde_json::to_value(SideState { d, sig, content, held }).unwrap_or(Value::Null);
     }

@@ -26,28 +26,101 @@ use uniflo_schema::{Body, Event, Usage, session_key};
 pub struct Antigravity {
     pub roots: Vec<PathBuf>,
     procs: Option<ProcCache>,
-    summaries: RwLock<HashMap<PathBuf, (FileSig, Arc<SummaryIndex>)>>,
+    /// Per-base summary index state + singleflight coordinator so concurrent readers of a
+    /// large `conversation_summaries.db` coalesce into at most one SQLite read per base.
+    summaries: RwLock<HashMap<PathBuf, Arc<BaseSummary>>>,
     /// Conversation database → cached workspace and per-step usage/model metadata, keyed by
     /// `file_sig(&[cdb, wal_of(&cdb)])` so live polling and line decoding open each DB at most
     /// once per signature change. Bounded to [`CONV_DB_CAP`] entries to keep daemon RSS flat.
     conv_dbs: RwLock<HashMap<PathBuf, (FileSig, Arc<ConvDb>)>>,
+    /// Per-conversation-DB singleflight locks so reading DB A never blocks DB B and concurrent
+    /// readers of the same DB coalesce into one read-only SQLite open.
+    conv_db_locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+    /// Partial-load tracking per conversation DB (bound to `FileSig`), kept outside `ConvDb`
+    /// so `conv_dbs` and `ConvDb { cwd, steps }` preserve their exact layout.
+    conv_db_meta: RwLock<HashMap<PathBuf, ConvDbMeta>>,
     /// Memoized `live()` probe output so FSEvents storms under `brain/` cannot re-crawl thousands
     /// of conversation directories dozens of times per second.
     live_cache: Mutex<Option<(Instant, Vec<LiveSession>)>>,
 }
 
 #[derive(Default)]
-struct SummaryIndex {
-    /// Conversation id → `(rank, title)`: rank 2 for `title`, rank 1 for `agent_name`.
-    titles: HashMap<String, (u8, String)>,
-    cwds: HashMap<String, String>,
-    parents: HashMap<String, String>,
+struct BaseSummary {
+    flight: Mutex<()>,
+    state: RwLock<SummaryCacheEntry>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
+struct SummaryCacheEntry {
+    /// Signature of `[conversation_summaries.db, conversation_summaries.db-wal]`.
+    db_sig: FileSig,
+    /// Signature of `[cache/last_conversations.json]`.
+    lc_sig: FileSig,
+    /// Safe lower-bound watermark for incremental `WHERE last_modified_time >= ?1`.
+    /// `None` forces a full singleflight reload on the next `db_sig` change.
+    watermark: Option<SummaryWatermark>,
+    /// Whether `snapshot.db_rows` has completed at least one full load from the current DB.
+    db_initialized: bool,
+    /// Count of table rows not represented as distinct entries in `snapshot.db_rows` (empty or
+    /// duplicate `conversation_id`), kept so `db_rows.len() + non_unique_or_empty_rows` tracks
+    /// `SELECT COUNT(*) FROM conversation_summaries`.
+    non_unique_or_empty_rows: usize,
+    /// Immutable layered snapshot (`lc_cwds` + `db_rows`) handed to readers in O(1).
+    snapshot: Arc<SummaryIndex>,
+}
+
+#[derive(Clone, Default)]
+struct SummaryIndex {
+    lc_cwds: Arc<HashMap<String, String>>,
+    db_rows: Arc<HashMap<String, SummaryRow>>,
+}
+
+impl SummaryIndex {
+    fn title(&self, id: &str) -> Option<&(u8, String)> {
+        self.db_rows.get(id).and_then(|r| r.title.as_ref())
+    }
+
+    fn cwd(&self, id: &str) -> Option<&str> {
+        self.db_rows.get(id).and_then(|r| r.cwd.as_deref()).or_else(|| self.lc_cwds.get(id).map(String::as_str))
+    }
+
+    fn parent(&self, id: &str) -> Option<&str> {
+        self.db_rows.get(id).and_then(|r| r.parent.as_deref())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SummaryRow {
+    /// `(rank, title)`: rank 2 for `title`, rank 1 for `agent_name`.
+    title: Option<(u8, String)>,
+    cwd: Option<String>,
+    parent: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SummaryWatermark {
+    Text(String),
+    Int(i64),
+}
+
+struct SummaryFields {
+    title: Option<(u8, String)>,
+    cwd: Option<String>,
+    parent: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
 struct ConvDb {
     cwd: Option<String>,
     steps: HashMap<i64, DbStep>,
+}
+
+#[derive(Debug, Default)]
+struct ConvDbMeta {
+    sig: FileSig,
+    cwd_loaded: bool,
+    /// Step indices already confirmed absent or lacking parseable metadata for `sig`.
+    missing_steps: HashSet<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -68,6 +141,12 @@ struct DbUsage {
 const PROC_TTL: Duration = Duration::from_secs(3);
 const LIVE_TTL: Duration = Duration::from_secs(2);
 const CONV_DB_CAP: usize = 256;
+/// Byte length of the second-granularity ISO-8601 / RFC3339 prefix (`YYYY-MM-DDTHH:MM:SS` or
+/// `YYYY-MM-DD HH:MM:SS`). Truncating variable-length fractional timestamps to this 19-byte
+/// floor ensures both whole-second (`+00:00` / `Z`) and fractional (`.123456+00:00` / `.123Z`)
+/// values within the same second satisfy `last_modified_time >= floor` despite ASCII ordering
+/// (`'+' < '.' < 'Z'`).
+const ISO_SECOND_PREFIX_LEN: usize = 19;
 
 impl Antigravity {
     pub fn new(roots: Vec<PathBuf>, procs: Option<ProcCache>) -> Self {
@@ -76,6 +155,8 @@ impl Antigravity {
             procs,
             summaries: RwLock::new(HashMap::new()),
             conv_dbs: RwLock::new(HashMap::new()),
+            conv_db_locks: Mutex::new(HashMap::new()),
+            conv_db_meta: RwLock::new(HashMap::new()),
             live_cache: Mutex::new(None),
         }
     }
@@ -84,135 +165,343 @@ impl Antigravity {
         self.roots.iter().filter_map(|r| r.parent()).filter(move |b| *b != base)
     }
 
-    fn summary_index(&self, base: &Path) -> Arc<SummaryIndex> {
-        let sdb = base.join("conversation_summaries.db");
-        let lc = base.join("cache/last_conversations.json");
-        let sig = file_sig(&[sdb.clone(), wal_of(&sdb), lc.clone()]);
-        if let Some((prev, idx)) = self.summaries.read().unwrap().get(base)
-            && *prev == sig
-        {
-            return idx.clone();
+    fn base_summary(&self, base: &Path) -> Arc<BaseSummary> {
+        if let Some(slot) = self.summaries.read().unwrap_or_else(|e| e.into_inner()).get(base) {
+            return slot.clone();
         }
-        let mut idx = SummaryIndex::default();
-        if let Ok(text) = std::fs::read_to_string(&lc)
-            && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text)
-        {
-            for (cwd, id) in map {
-                if let Some(id) = id.as_str().filter(|s| !s.is_empty())
-                    && !cwd.is_empty()
-                {
-                    idx.cwds.entry(id.to_owned()).or_insert(cwd);
-                }
-            }
-        }
-        if sdb.is_file()
-            && let Ok(conn) = open_ro(&sdb)
-            && let Ok(cols) = columns(&conn, "conversation_summaries")
-            && cols.contains("conversation_id")
-        {
-            let sql = format!(
-                "SELECT conversation_id, {}, {}, {}, {} FROM conversation_summaries",
-                col(&cols, "title"),
-                col(&cols, "workspace_uris"),
-                col(&cols, "parent_conversation_id"),
-                col(&cols, "agent_name"),
-            );
-            if let Ok(mut st) = conn.prepare(&sql)
-                && let Ok(rows) = st.query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0).unwrap_or_default(),
-                        r.get::<_, String>(1).unwrap_or_default(),
-                        r.get::<_, String>(2).unwrap_or_default(),
-                        r.get::<_, String>(3).unwrap_or_default(),
-                        r.get::<_, String>(4).unwrap_or_default(),
-                    ))
-                })
-            {
-                for (id, title, uris, parent, agent_name) in rows.flatten() {
-                    if id.is_empty() {
-                        continue;
-                    }
-                    let title = title.trim();
-                    let agent_name = agent_name.trim();
-                    if !title.is_empty() {
-                        idx.titles.insert(id.clone(), (2, title.to_owned()));
-                    } else if !agent_name.is_empty() && idx.titles.get(&id).is_none_or(|(r, _)| *r <= 1) {
-                        idx.titles.insert(id.clone(), (1, agent_name.to_owned()));
-                    }
-                    if let Some(cwd) = parse_workspace_uris(&uris) {
-                        idx.cwds.insert(id.clone(), cwd);
-                    }
-                    let parent = parent.trim();
-                    if !parent.is_empty() {
-                        idx.parents.insert(id, parent.to_owned());
-                    }
-                }
-            }
-        }
-        let arc = Arc::new(idx);
-        self.summaries.write().unwrap().insert(base.to_path_buf(), (sig, arc.clone()));
-        arc
+        let mut map = self.summaries.write().unwrap_or_else(|e| e.into_inner());
+        map.entry(base.to_path_buf()).or_insert_with(|| Arc::new(BaseSummary::default())).clone()
     }
 
-    fn summary_title(&self, base: &Path, id: &str) -> Option<(u8, String)> {
-        let mut best = self.summary_index(base).titles.get(id).cloned();
-        if best.as_ref().is_some_and(|(r, _)| *r >= 2) {
-            return best;
+    fn summary_index(&self, base: &Path) -> Arc<SummaryIndex> {
+        let slot = self.base_summary(base);
+        let sdb = base.join("conversation_summaries.db");
+        let lc = base.join("cache/last_conversations.json");
+        let db_sig = file_sig(&[sdb.clone(), wal_of(&sdb)]);
+        let lc_sig = file_sig(std::slice::from_ref(&lc));
+        {
+            let entry = slot.state.read().unwrap_or_else(|e| e.into_inner());
+            if entry.db_sig == db_sig && entry.lc_sig == lc_sig {
+                return entry.snapshot.clone();
+            }
         }
-        for other in self.other_bases(base) {
-            if let Some((r, t)) = self.summary_index(other).titles.get(id)
-                && best.as_ref().is_none_or(|(br, _)| *r > *br)
-            {
-                best = Some((*r, t.clone()));
-                if *r >= 2 {
+        let _flight = slot.flight.lock().unwrap_or_else(|e| e.into_inner());
+        let db_sig = file_sig(&[sdb.clone(), wal_of(&sdb)]);
+        let lc_sig = file_sig(std::slice::from_ref(&lc));
+        let (need_lc, need_db, prev_db_rows, prev_wm, prev_init, prev_extra, db_shrank) = {
+            let entry = slot.state.read().unwrap_or_else(|e| e.into_inner());
+            if entry.db_sig == db_sig && entry.lc_sig == lc_sig {
+                return entry.snapshot.clone();
+            }
+            let db_shrank = entry
+                .db_sig
+                .first()
+                .is_some_and(|&(_, prev_len)| db_sig.first().is_none_or(|&(_, cur_len)| cur_len < prev_len));
+            (
+                entry.lc_sig != lc_sig,
+                entry.db_sig != db_sig,
+                entry.snapshot.db_rows.clone(),
+                entry.watermark.clone(),
+                entry.db_initialized,
+                entry.non_unique_or_empty_rows,
+                db_shrank,
+            )
+        };
+
+        let new_lc = need_lc.then(|| load_last_conversations(&lc));
+        let db_refresh =
+            need_db.then(|| refresh_summaries_db(&sdb, &prev_db_rows, prev_wm, prev_init, prev_extra, db_shrank));
+        // Drop local `Arc` reference before acquiring write lock so `Arc::make_mut` can apply
+        // incremental deltas in place when no concurrent reader holds the previous snapshot.
+        drop(prev_db_rows);
+
+        let mut entry = slot.state.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(lc_cwds) = new_lc {
+            entry.lc_sig = lc_sig;
+            Arc::make_mut(&mut entry.snapshot).lc_cwds = Arc::new(lc_cwds);
+        }
+        if let Some(refresh) = db_refresh {
+            match refresh {
+                DbRefresh::TransientError => {}
+                DbRefresh::Missing => {
+                    entry.db_sig = db_sig;
+                    entry.watermark = None;
+                    entry.db_initialized = false;
+                    entry.non_unique_or_empty_rows = 0;
+                    if !entry.snapshot.db_rows.is_empty() {
+                        Arc::make_mut(&mut entry.snapshot).db_rows = Arc::new(HashMap::new());
+                    }
+                }
+                DbRefresh::Full { rows, watermark, non_unique_or_empty_rows } => {
+                    entry.db_sig = db_sig;
+                    entry.watermark = watermark;
+                    entry.db_initialized = true;
+                    entry.non_unique_or_empty_rows = non_unique_or_empty_rows;
+                    Arc::make_mut(&mut entry.snapshot).db_rows = Arc::new(rows);
+                }
+                DbRefresh::Incremental { upserts, live_ids, watermark, non_unique_or_empty_rows } => {
+                    entry.db_sig = db_sig;
+                    entry.watermark = watermark;
+                    entry.db_initialized = true;
+                    entry.non_unique_or_empty_rows = non_unique_or_empty_rows;
+                    if !upserts.is_empty() || live_ids.is_some() {
+                        let snap = Arc::make_mut(&mut entry.snapshot);
+                        let rows = Arc::make_mut(&mut snap.db_rows);
+                        for (id, row) in upserts {
+                            rows.insert(id, row);
+                        }
+                        if let Some(live) = live_ids {
+                            rows.retain(|id, _| live.contains(id));
+                        }
+                    }
+                }
+            }
+        }
+        entry.snapshot.clone()
+    }
+
+    fn summary_fields(&self, base: &Path, id: &str) -> SummaryFields {
+        let base_idx = self.summary_index(base);
+        let mut title = base_idx.title(id).cloned();
+        let mut cwd = base_idx.cwd(id).map(str::to_owned);
+        let mut parent = base_idx.parent(id).map(str::to_owned);
+        if title.as_ref().is_none_or(|(r, _)| *r < 2) || cwd.is_none() || parent.is_none() {
+            for other in self.other_bases(base) {
+                let idx = self.summary_index(other);
+                if let Some((r, t)) = idx.title(id)
+                    && title.as_ref().is_none_or(|(br, _)| *r > *br)
+                {
+                    title = Some((*r, t.clone()));
+                }
+                if cwd.is_none() {
+                    cwd = idx.cwd(id).map(str::to_owned);
+                }
+                if parent.is_none() {
+                    parent = idx.parent(id).map(str::to_owned);
+                }
+                if title.as_ref().is_some_and(|(r, _)| *r >= 2) && cwd.is_some() && parent.is_some() {
                     break;
                 }
             }
         }
-        best
+        SummaryFields { title, cwd, parent }
     }
 
     fn cwd_of(&self, base: &Path, id: &str) -> Option<String> {
         // Check cached summary indexes first (O(1) memory lookup) before opening per-session
-        // SQLite DBs, avoiding protobuf step decoding of actively streaming conversations.
-        if let Some(cwd) = self.summary_index(base).cwds.get(id).cloned() {
-            return Some(cwd);
+        // SQLite DBs, avoiding disk I/O for conversations already present in the summary cache.
+        if let Some(cwd) = self.summary_index(base).cwd(id) {
+            return Some(cwd.to_owned());
         }
-        if let Some(cwd) = self.other_bases(base).find_map(|b| self.summary_index(b).cwds.get(id).cloned()) {
+        if let Some(cwd) = self.other_bases(base).find_map(|b| self.summary_index(b).cwd(id).map(str::to_owned)) {
             return Some(cwd);
         }
         let cdb = base.join("conversations").join(format!("{id}.db"));
         self.conv_db(&cdb).cwd.clone()
     }
 
-    fn parent_of(&self, base: &Path, id: &str) -> Option<String> {
-        self.summary_index(base)
-            .parents
-            .get(id)
-            .cloned()
-            .or_else(|| self.other_bases(base).find_map(|b| self.summary_index(b).parents.get(id).cloned()))
+    fn conv_db_lock(&self, cdb: &Path) -> Arc<Mutex<()>> {
+        let mut locks = self.conv_db_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if locks.len() >= CONV_DB_CAP && !locks.contains_key(cdb) {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        locks.entry(cdb.to_path_buf()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
     }
 
+    /// Ensure workspace `cwd` for `cdb` is loaded for its current file signature using a
+    /// lightweight `SELECT data FROM trajectory_metadata_blob LIMIT 1` query (never scans
+    /// `steps`). Preserves any per-step entries already cached for the same signature.
     fn conv_db(&self, cdb: &Path) -> Arc<ConvDb> {
         let sig = file_sig(&[cdb.to_path_buf(), wal_of(cdb)]);
-        if let Some((prev, db)) = self.conv_dbs.read().unwrap().get(cdb)
-            && *prev == sig
         {
-            return db.clone();
+            let dbs = self.conv_dbs.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((prev, db)) = dbs.get(cdb)
+                && *prev == sig
+                && (db.cwd.is_some()
+                    || self
+                        .conv_db_meta
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(cdb)
+                        .is_some_and(|m| m.sig == sig && m.cwd_loaded))
+            {
+                return db.clone();
+            }
         }
-        let db = Arc::new(load_conv_db(cdb));
-        let mut cache = self.conv_dbs.write().unwrap();
-        if cache.len() >= CONV_DB_CAP && !cache.contains_key(cdb) {
-            cache.clear();
+        let db_lock = self.conv_db_lock(cdb);
+        let _flight = db_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let sig = file_sig(&[cdb.to_path_buf(), wal_of(cdb)]);
+        {
+            let dbs = self.conv_dbs.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((prev, db)) = dbs.get(cdb)
+                && *prev == sig
+                && (db.cwd.is_some()
+                    || self
+                        .conv_db_meta
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(cdb)
+                        .is_some_and(|m| m.sig == sig && m.cwd_loaded))
+            {
+                return db.clone();
+            }
         }
-        cache.insert(cdb.to_path_buf(), (sig, db.clone()));
-        db
+        let Ok(cwd) = load_conv_db_cwd(cdb) else {
+            return self
+                .conv_dbs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(cdb)
+                .map(|(_, db)| db.clone())
+                .unwrap_or_else(|| Arc::new(ConvDb::default()));
+        };
+        let mut dbs = self.conv_dbs.write().unwrap_or_else(|e| e.into_inner());
+        let mut metas = self.conv_db_meta.write().unwrap_or_else(|e| e.into_inner());
+        if dbs.len() >= CONV_DB_CAP && !dbs.contains_key(cdb) {
+            dbs.clear();
+            metas.clear();
+        }
+        if dbs.get(cdb).is_some_and(|(prev, _)| *prev == sig) {
+            let (_, existing) = dbs.get_mut(cdb).unwrap();
+            Arc::make_mut(existing).cwd = cwd;
+            let meta = metas.entry(cdb.to_path_buf()).or_default();
+            if meta.sig != sig {
+                *meta = ConvDbMeta { sig, cwd_loaded: true, missing_steps: HashSet::new() };
+            } else {
+                meta.cwd_loaded = true;
+            }
+            existing.clone()
+        } else {
+            let arc = Arc::new(ConvDb { cwd, steps: HashMap::new() });
+            dbs.insert(cdb.to_path_buf(), (sig.clone(), arc.clone()));
+            metas.insert(cdb.to_path_buf(), ConvDbMeta { sig, cwd_loaded: true, missing_steps: HashSet::new() });
+            arc
+        }
     }
 
-    fn conv_db_for_src(&self, src: &Path) -> Option<Arc<ConvDb>> {
+    /// Batch-prefetch step metadata for `steps` from `conversations/<id>.db` using a single
+    /// per-DB `open_ro` connection and primary-key lookups (`WHERE idx = ?1`).
+    fn prefetch_steps(&self, src: &Path, steps: &[i64]) -> Option<Arc<ConvDb>> {
         let (base, id) = base_and_id(src)?;
         let cdb = base.join("conversations").join(format!("{id}.db"));
-        Some(self.conv_db(&cdb))
+        Some(self.prefetch_steps_at(&cdb, steps))
+    }
+
+    fn prefetch_steps_at(&self, cdb: &Path, steps: &[i64]) -> Arc<ConvDb> {
+        if steps.iter().all(|&s| s < 0) {
+            return Arc::new(ConvDb::default());
+        }
+        let sig = file_sig(&[cdb.to_path_buf(), wal_of(cdb)]);
+        {
+            let dbs = self.conv_dbs.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((prev, db)) = dbs.get(cdb)
+                && *prev == sig
+            {
+                let metas = self.conv_db_meta.read().unwrap_or_else(|e| e.into_inner());
+                let missing = metas.get(cdb).filter(|m| m.sig == sig).map(|m| &m.missing_steps);
+                if steps.iter().all(|&s| s < 0 || db.steps.contains_key(&s) || missing.is_some_and(|m| m.contains(&s)))
+                {
+                    return db.clone();
+                }
+            }
+        }
+        let db_lock = self.conv_db_lock(cdb);
+        let _flight = db_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let sig = file_sig(&[cdb.to_path_buf(), wal_of(cdb)]);
+        let mut to_fetch = Vec::new();
+        {
+            let dbs = self.conv_dbs.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((prev, db)) = dbs.get(cdb)
+                && *prev == sig
+            {
+                let metas = self.conv_db_meta.read().unwrap_or_else(|e| e.into_inner());
+                let missing = metas.get(cdb).filter(|m| m.sig == sig).map(|m| &m.missing_steps);
+                for &s in steps {
+                    if s >= 0 && !db.steps.contains_key(&s) && !missing.is_some_and(|m| m.contains(&s)) {
+                        to_fetch.push(s);
+                    }
+                }
+                if to_fetch.is_empty() {
+                    return db.clone();
+                }
+            } else {
+                to_fetch.extend(steps.iter().copied().filter(|&s| s >= 0));
+            }
+        }
+        to_fetch.sort_unstable();
+        to_fetch.dedup();
+
+        let Ok(fetched) = load_conv_db_steps(cdb, &to_fetch) else {
+            return Arc::new(ConvDb::default());
+        };
+
+        let mut dbs = self.conv_dbs.write().unwrap_or_else(|e| e.into_inner());
+        let mut metas = self.conv_db_meta.write().unwrap_or_else(|e| e.into_inner());
+        if dbs.len() >= CONV_DB_CAP && !dbs.contains_key(cdb) {
+            dbs.clear();
+            metas.clear();
+        }
+        if dbs.get(cdb).is_some_and(|(prev, _)| *prev == sig) {
+            let (_, existing) = dbs.get_mut(cdb).unwrap();
+            let db = Arc::make_mut(existing);
+            let meta = metas.entry(cdb.to_path_buf()).or_default();
+            if meta.sig != sig {
+                *meta = ConvDbMeta { sig, cwd_loaded: db.cwd.is_some(), missing_steps: HashSet::new() };
+            }
+            for (idx, step_opt) in fetched {
+                match step_opt {
+                    Some(step) => {
+                        db.steps.insert(idx, step);
+                        meta.missing_steps.remove(&idx);
+                    }
+                    None => {
+                        meta.missing_steps.insert(idx);
+                    }
+                }
+            }
+            existing.clone()
+        } else {
+            let mut steps_map = HashMap::new();
+            let mut missing_steps = HashSet::new();
+            for (idx, step_opt) in fetched {
+                match step_opt {
+                    Some(step) => {
+                        steps_map.insert(idx, step);
+                    }
+                    None => {
+                        missing_steps.insert(idx);
+                    }
+                }
+            }
+            let arc = Arc::new(ConvDb { cwd: None, steps: steps_map });
+            dbs.insert(cdb.to_path_buf(), (sig.clone(), arc.clone()));
+            metas.insert(cdb.to_path_buf(), ConvDbMeta { sig, cwd_loaded: false, missing_steps });
+            arc
+        }
+    }
+
+    fn step_from_db(&self, src: &Path, step: i64) -> Option<DbStep> {
+        if step < 0 {
+            return None;
+        }
+        let (base, id) = base_and_id(src)?;
+        let cdb = base.join("conversations").join(format!("{id}.db"));
+        let sig = file_sig(&[cdb.clone(), wal_of(&cdb)]);
+        {
+            let dbs = self.conv_dbs.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((prev, db)) = dbs.get(&cdb)
+                && *prev == sig
+            {
+                if let Some(found) = db.steps.get(&step) {
+                    return Some(found.clone());
+                }
+                let metas = self.conv_db_meta.read().unwrap_or_else(|e| e.into_inner());
+                if metas.get(&cdb).is_some_and(|m| m.sig == sig && m.missing_steps.contains(&step)) {
+                    return None;
+                }
+            }
+        }
+        self.prefetch_steps_at(&cdb, &[step]).steps.get(&step).cloned()
     }
 
     fn resolve_step(&self, src: &Path, step: i64, v: &Value, need_db: bool) -> (Option<String>, Option<DbStep>) {
@@ -225,15 +514,106 @@ impl Antigravity {
             },
             None => (None, false),
         };
-        let db_step = if step >= 0 && (need_db || resolved_inline.is_none()) {
-            self.conv_db_for_src(src).and_then(|db| db.steps.get(&step).cloned())
-        } else {
-            None
-        };
+        let db_step =
+            if step >= 0 && (need_db || resolved_inline.is_none()) { self.step_from_db(src, step) } else { None };
         let model = resolved_inline
             .or_else(|| db_step.as_ref().and_then(|s| s.model.clone()))
             .or_else(|| is_placeholder.then(|| raw_inline.unwrap().to_owned()));
         (model, db_step)
+    }
+
+    fn build_sidecar_records(
+        &self,
+        src: &Path,
+        base: &Path,
+        id: &str,
+        fields: SummaryFields,
+        state: &mut Links,
+    ) -> Vec<Record> {
+        let pbtxt = base.join("annotations").join(format!("{id}.pbtxt"));
+        let title = pbtxt_title(&pbtxt)
+            .or_else(|| {
+                self.other_bases(base).find_map(|b| pbtxt_title(&b.join("annotations").join(format!("{id}.pbtxt"))))
+            })
+            .map(|t| (3, t))
+            .or(fields.title);
+        let cwd = fields.cwd.or_else(|| {
+            let cdb = base.join("conversations").join(format!("{id}.db"));
+            self.conv_db(&cdb).cwd.clone()
+        });
+        let parent = fields.parent;
+
+        let mut model_patch = None;
+        let mut events = Vec::new();
+        let need_planner_model =
+            state.planner_max > 0 && state.last_model_step.is_none_or(|prev| prev < state.planner_max);
+        if !state.pending_usage.is_empty() || need_planner_model {
+            let mut wanted = Vec::with_capacity(state.pending_usage.len() + usize::from(need_planner_model));
+            if need_planner_model {
+                wanted.push(state.planner_max);
+            }
+            for pu in &state.pending_usage {
+                if pu.step >= 0 {
+                    wanted.push(pu.step);
+                }
+            }
+            let db = self.prefetch_steps(src, &wanted).unwrap_or_default();
+            let session = session_key("antigravity", id);
+            if need_planner_model && let Some(m) = db.steps.get(&state.planner_max).and_then(|s| s.model.clone()) {
+                state.last_model_step = Some(state.planner_max);
+                model_patch = Some(m);
+            }
+            state.pending_usage.retain(|pu| {
+                let Some(db_step) = db.steps.get(&pu.step) else {
+                    return true;
+                };
+                let model = pu
+                    .model
+                    .as_deref()
+                    .and_then(|raw| {
+                        resolve_placeholder_model(raw)
+                            .map(str::to_owned)
+                            .or_else(|| (!raw.starts_with("MODEL_PLACEHOLDER_")).then(|| raw.to_owned()))
+                    })
+                    .or_else(|| db_step.model.clone())
+                    .or_else(|| pu.model.clone());
+                if let Some(m) = &model {
+                    let allow = if pu.is_checkpoint {
+                        state.last_model_step.is_none()
+                    } else {
+                        state.last_model_step.is_none_or(|prev| pu.step >= prev)
+                    };
+                    if allow {
+                        if !pu.is_checkpoint {
+                            state.last_model_step = Some(pu.step);
+                        }
+                        model_patch = Some(m.clone());
+                    }
+                }
+                let Some(db_u) = db_step.usage.as_ref() else {
+                    return true;
+                };
+                let usage = build_usage(pu, Some(db_u), model);
+                events.push(Record::Event(Event {
+                    id: format!("s{}:u", pu.step),
+                    session: session.clone(),
+                    ts: pu.ts,
+                    pos: None,
+                    partial: false,
+                    truncated: false,
+                    body: Body::Usage(usage),
+                }));
+                false
+            });
+        }
+
+        let patch = MetaPatch { parent, title, cwd, model: model_patch, ..Default::default() };
+        let mut out = Vec::new();
+        if !patch.is_empty() {
+            out.push(Record::Meta(patch));
+        }
+        out.extend(events);
+        out
     }
 
     fn has_session(&self, id: &str) -> bool {
@@ -668,10 +1048,6 @@ impl LineDecoder for Antigravity {
             }
         }
     }
-
-    fn history_text_budget(&self) -> Option<usize> {
-        Some(1024)
-    }
 }
 
 impl Sidecar for Antigravity {
@@ -703,110 +1079,35 @@ impl Sidecar for Antigravity {
         let Some((base, id)) = base_and_id(src) else { return Vec::new() };
         let mut sig = file_sig(&self.sidecars(src));
         // Hash only this session's slice of the shared `conversation_summaries.db` and
-        // `last_conversations.json` so updating one conversation does not re-read all ~700 others.
-        // Snapshot each base's summary index once to avoid repeating `stat` calls 3x per check.
-        let base_idx = self.summary_index(base);
-        let other_idxs: Vec<Arc<SummaryIndex>> = self.other_bases(base).map(|b| self.summary_index(b)).collect();
-        let mut best_title = base_idx.titles.get(id).cloned();
-        if best_title.as_ref().is_none_or(|(r, _)| *r < 2) {
-            for idx in &other_idxs {
-                if let Some((r, t)) = idx.titles.get(id)
-                    && best_title.as_ref().is_none_or(|(br, _)| *r > *br)
-                {
-                    best_title = Some((*r, t.clone()));
-                    if *r >= 2 {
-                        break;
-                    }
-                }
-            }
-        }
-        let summary_cwd =
-            base_idx.cwds.get(id).or_else(|| other_idxs.iter().find_map(|idx| idx.cwds.get(id))).map(String::as_str);
-        let parent = base_idx
-            .parents
-            .get(id)
-            .or_else(|| other_idxs.iter().find_map(|idx| idx.parents.get(id)))
-            .map(String::as_str);
-        let h = fnv_summary(best_title.as_ref(), summary_cwd, parent);
+        // `last_conversations.json` so updating one conversation does not re-read all others.
+        let fields = self.summary_fields(base, id);
+        let h = fnv_summary(fields.title.as_ref(), fields.cwd.as_deref(), fields.parent.as_deref());
         sig.push((0, h));
         sig
     }
 
     fn sidecar(&self, src: &Path, state: &mut Links) -> Vec<Record> {
         let Some((base, id)) = base_and_id(src) else { return Vec::new() };
-        let pbtxt = base.join("annotations").join(format!("{id}.pbtxt"));
-        let title = pbtxt_title(&pbtxt)
-            .or_else(|| {
-                self.other_bases(base).find_map(|b| pbtxt_title(&b.join("annotations").join(format!("{id}.pbtxt"))))
-            })
-            .map(|t| (3, t))
-            .or_else(|| self.summary_title(base, id));
-        let cwd = self.cwd_of(base, id);
-        let parent = self.parent_of(base, id);
+        let fields = self.summary_fields(base, id);
+        self.build_sidecar_records(src, base, id, fields, state)
+    }
 
-        let mut model_patch = None;
-        let mut events = Vec::new();
-        let need_planner_model =
-            state.planner_max > 0 && state.last_model_step.is_none_or(|prev| prev < state.planner_max);
-        if !state.pending_usage.is_empty() || need_planner_model {
-            let cdb = base.join("conversations").join(format!("{id}.db"));
-            let db = self.conv_db(&cdb);
-            let session = session_key("antigravity", id);
-            if need_planner_model && let Some(m) = db.steps.get(&state.planner_max).and_then(|s| s.model.clone()) {
-                state.last_model_step = Some(state.planner_max);
-                model_patch = Some(m);
-            }
-            state.pending_usage.retain(|pu| {
-                let Some(db_step) = db.steps.get(&pu.step) else {
-                    return true;
-                };
-                let model = pu
-                    .model
-                    .as_deref()
-                    .and_then(|raw| {
-                        resolve_placeholder_model(raw)
-                            .map(str::to_owned)
-                            .or_else(|| (!raw.starts_with("MODEL_PLACEHOLDER_")).then(|| raw.to_owned()))
-                    })
-                    .or_else(|| db_step.model.clone())
-                    .or_else(|| pu.model.clone());
-                if let Some(m) = &model {
-                    let allow = if pu.is_checkpoint {
-                        state.last_model_step.is_none()
-                    } else {
-                        state.last_model_step.is_none_or(|prev| pu.step >= prev)
-                    };
-                    if allow {
-                        if !pu.is_checkpoint {
-                            state.last_model_step = Some(pu.step);
-                        }
-                        model_patch = Some(m.clone());
-                    }
-                }
-                let Some(db_u) = db_step.usage.as_ref() else {
-                    return true;
-                };
-                let usage = build_usage(pu, Some(db_u), model);
-                events.push(Record::Event(Event {
-                    id: format!("s{}:u", pu.step),
-                    session: session.clone(),
-                    ts: pu.ts,
-                    pos: None,
-                    partial: false,
-                    truncated: false,
-                    body: Body::Usage(usage),
-                }));
-                false
-            });
+    fn sidecar_if_changed(
+        &self,
+        src: &Path,
+        prev_sig: Option<&[(i64, u64)]>,
+        state: &mut Links,
+    ) -> (FileSig, Vec<Record>) {
+        let Some((base, id)) = base_and_id(src) else { return (Vec::new(), Vec::new()) };
+        let mut sig = file_sig(&self.sidecars(src));
+        let fields = self.summary_fields(base, id);
+        let h = fnv_summary(fields.title.as_ref(), fields.cwd.as_deref(), fields.parent.as_deref());
+        sig.push((0, h));
+        if prev_sig.is_some_and(|prev| prev == sig.as_slice()) {
+            return (sig, Vec::new());
         }
-
-        let patch = MetaPatch { parent, title, cwd, model: model_patch, ..Default::default() };
-        let mut out = Vec::new();
-        if !patch.is_empty() {
-            out.push(Record::Meta(patch));
-        }
-        out.extend(events);
-        out
+        let records = self.build_sidecar_records(src, base, id, fields, state);
+        (sig, records)
     }
 }
 
@@ -892,29 +1193,362 @@ fn pbtxt_title(path: &Path) -> Option<String> {
     None
 }
 
-fn load_conv_db(path: &Path) -> ConvDb {
-    let mut out = ConvDb::default();
-    if !path.is_file() {
-        return out;
-    }
-    let Ok(conn) = open_ro(path) else {
-        return out;
-    };
-    if let Ok(data) =
-        conn.query_row("SELECT data FROM trajectory_metadata_blob LIMIT 1", [], |r| r.get::<_, Vec<u8>>(0))
+enum DbRefresh {
+    /// Transient SQLite open/busy error: keep existing cached rows and retry next call.
+    TransientError,
+    /// File absent or table lacks `conversation_id`.
+    Missing,
+    /// Full singleflight scan completed.
+    Full { rows: HashMap<String, SummaryRow>, watermark: Option<SummaryWatermark>, non_unique_or_empty_rows: usize },
+    /// Incremental refresh via `WHERE last_modified_time >= ?1` plus covering-index delete check.
+    Incremental {
+        upserts: HashMap<String, SummaryRow>,
+        live_ids: Option<HashSet<String>>,
+        watermark: Option<SummaryWatermark>,
+        non_unique_or_empty_rows: usize,
+    },
+}
+
+fn load_last_conversations(path: &Path) -> HashMap<String, String> {
+    let mut cwds = HashMap::new();
+    if let Ok(text) = std::fs::read_to_string(path)
+        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text)
     {
-        out.cwd = extract_file_uri(&data);
-    }
-    if let Ok(mut st) = conn.prepare("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL")
-        && let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
-    {
-        for (idx, blob) in rows.flatten() {
-            if let Some(step) = parse_step_metadata(&blob) {
-                out.steps.insert(idx, step);
+        for (cwd, id) in map {
+            if let Some(id) = id.as_str().filter(|s| !s.is_empty())
+                && !cwd.is_empty()
+            {
+                cwds.entry(id.to_owned()).or_insert(cwd);
             }
         }
     }
-    out
+    cwds
+}
+
+fn summary_row_from_cols(title: &str, uris: &str, parent: &str, agent_name: &str) -> SummaryRow {
+    let title_t = title.trim();
+    let agent_t = agent_name.trim();
+    let resolved_title = if !title_t.is_empty() {
+        Some((2, title_t.to_owned()))
+    } else if !agent_t.is_empty() {
+        Some((1, agent_t.to_owned()))
+    } else {
+        None
+    };
+    let cwd = parse_workspace_uris(uris);
+    let parent_t = parent.trim();
+    let parent = (!parent_t.is_empty()).then(|| parent_t.to_owned());
+    SummaryRow { title: resolved_title, cwd, parent }
+}
+
+fn merge_same_scan_row(existing: &mut SummaryRow, incoming: SummaryRow) {
+    if let Some((rank, t)) = incoming.title
+        && existing.title.as_ref().is_none_or(|(er, _)| rank >= *er)
+    {
+        existing.title = Some((rank, t));
+    }
+    if incoming.cwd.is_some() {
+        existing.cwd = incoming.cwd;
+    }
+    if incoming.parent.is_some() {
+        existing.parent = incoming.parent;
+    }
+}
+
+fn is_iso_second_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < ISO_SECOND_PREFIX_LEN {
+        return false;
+    }
+    b[4] == b'-'
+        && b[7] == b'-'
+        && (b[10] == b'T' || b[10] == b' ')
+        && b[13] == b':'
+        && b[16] == b':'
+        && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18].into_iter().all(|i| b[i].is_ascii_digit())
+}
+
+fn parse_summary_watermark(val: rusqlite::types::ValueRef<'_>) -> Option<SummaryWatermark> {
+    match val {
+        rusqlite::types::ValueRef::Text(bytes) => {
+            let s = std::str::from_utf8(bytes).ok()?.trim();
+            if s.is_empty() {
+                return None;
+            }
+            let floor = if is_iso_second_prefix(s) { &s[..ISO_SECOND_PREFIX_LEN] } else { s };
+            Some(SummaryWatermark::Text(floor.to_owned()))
+        }
+        rusqlite::types::ValueRef::Integer(n) => Some(SummaryWatermark::Int(n)),
+        _ => None,
+    }
+}
+
+fn advance_watermark(current: &mut Option<SummaryWatermark>, incoming: Option<SummaryWatermark>, ok: &mut bool) {
+    let Some(next) = incoming else {
+        *ok = false;
+        return;
+    };
+    match (current.as_mut(), next) {
+        (None, wm) => *current = Some(wm),
+        (Some(SummaryWatermark::Text(cur)), SummaryWatermark::Text(cand)) => {
+            if is_iso_second_prefix(cur) && is_iso_second_prefix(&cand) && cur.as_bytes()[10] != cand.as_bytes()[10] {
+                *ok = false;
+            } else if cand > *cur {
+                *cur = cand;
+            }
+        }
+        (Some(SummaryWatermark::Int(cur)), SummaryWatermark::Int(cand)) => {
+            if cand > *cur {
+                *cur = cand;
+            }
+        }
+        _ => {
+            *ok = false;
+        }
+    }
+}
+
+fn read_summary_row(r: &rusqlite::Row<'_>) -> (String, SummaryRow, Option<SummaryWatermark>) {
+    let id = r.get::<_, Option<String>>(0).ok().flatten().unwrap_or_default();
+    let title = r.get::<_, Option<String>>(1).ok().flatten().unwrap_or_default();
+    let uris = r.get::<_, Option<String>>(2).ok().flatten().unwrap_or_default();
+    let parent = r.get::<_, Option<String>>(3).ok().flatten().unwrap_or_default();
+    let agent_name = r.get::<_, Option<String>>(4).ok().flatten().unwrap_or_default();
+    let wm = r.get_ref(5).ok().and_then(parse_summary_watermark);
+    (id, summary_row_from_cols(&title, &uris, &parent, &agent_name), wm)
+}
+
+fn refresh_summaries_db(
+    sdb: &Path,
+    prev_db_rows: &HashMap<String, SummaryRow>,
+    prev_watermark: Option<SummaryWatermark>,
+    prev_initialized: bool,
+    prev_extra_rows: usize,
+    db_shrank: bool,
+) -> DbRefresh {
+    if !sdb.is_file() {
+        return DbRefresh::Missing;
+    }
+    let Ok(conn) = open_ro(sdb) else {
+        return DbRefresh::TransientError;
+    };
+    let Ok(cols) = columns(&conn, "conversation_summaries") else {
+        return DbRefresh::TransientError;
+    };
+    if !cols.contains("conversation_id") {
+        return DbRefresh::Missing;
+    }
+    let has_lmt = cols.contains("last_modified_time");
+    let title_col = col(&cols, "title");
+    let uris_col = col(&cols, "workspace_uris");
+    let parent_col = col(&cols, "parent_conversation_id");
+    let agent_col = col(&cols, "agent_name");
+
+    if prev_initialized
+        && !db_shrank
+        && has_lmt
+        && let Some(wm) = prev_watermark
+    {
+        let sql = format!(
+            "SELECT conversation_id, {title_col}, {uris_col}, {parent_col}, {agent_col}, last_modified_time \
+             FROM conversation_summaries WHERE last_modified_time >= ?1"
+        );
+        let Ok(mut st) = conn.prepare(&sql) else {
+            return DbRefresh::TransientError;
+        };
+        let mut new_wm = Some(wm.clone());
+        let mut wm_ok = true;
+        let mut upserts: HashMap<String, SummaryRow> = HashMap::new();
+        {
+            let rows_res = match &wm {
+                SummaryWatermark::Text(s) => st.query([s.as_str()]),
+                SummaryWatermark::Int(n) => st.query([*n]),
+            };
+            let Ok(mut rows) = rows_res else {
+                return DbRefresh::TransientError;
+            };
+            loop {
+                let row = match rows.next() {
+                    Ok(Some(r)) => r,
+                    Ok(None) => break,
+                    Err(_) => return DbRefresh::TransientError,
+                };
+                let (id, srow, row_wm) = read_summary_row(row);
+                advance_watermark(&mut new_wm, row_wm, &mut wm_ok);
+                if id.is_empty() {
+                    continue;
+                }
+                upserts.entry(id).and_modify(|existing| merge_same_scan_row(existing, srow.clone())).or_insert(srow);
+            }
+        }
+
+        // Covering-index row count check: zero `raw_summary` BLOB reads on the common path.
+        let db_count: usize =
+            match conn.query_row("SELECT COUNT(*) FROM conversation_summaries", [], |r| r.get::<_, i64>(0)) {
+                Ok(n) if n >= 0 => n as usize,
+                _ => return DbRefresh::TransientError,
+            };
+        let new_keys = upserts.keys().filter(|k| !prev_db_rows.contains_key(*k)).count();
+        let projected_len = prev_db_rows.len() + new_keys;
+        if projected_len + prev_extra_rows != db_count {
+            // Covering-index ID scan catches deletes (including delete+insert in one batch) and
+            // any rows inserted below the watermark without reading `raw_summary` BLOBs.
+            let Ok(mut id_st) = conn.prepare("SELECT conversation_id FROM conversation_summaries") else {
+                return DbRefresh::TransientError;
+            };
+            let Ok(mut id_rows) = id_st.query([]) else {
+                return DbRefresh::TransientError;
+            };
+            let mut live_ids = HashSet::with_capacity(db_count);
+            let mut total_seen = 0usize;
+            loop {
+                let row = match id_rows.next() {
+                    Ok(Some(r)) => r,
+                    Ok(None) => break,
+                    Err(_) => return DbRefresh::TransientError,
+                };
+                total_seen += 1;
+                let id = row.get::<_, Option<String>>(0).ok().flatten().unwrap_or_default();
+                if !id.is_empty() {
+                    live_ids.insert(id);
+                }
+            }
+            drop(id_rows);
+            drop(id_st);
+
+            let missing_ids: Vec<&str> = live_ids
+                .iter()
+                .filter(|id| !prev_db_rows.contains_key(id.as_str()) && !upserts.contains_key(id.as_str()))
+                .map(String::as_str)
+                .collect();
+            if !missing_ids.is_empty() {
+                let pk_sql = format!(
+                    "SELECT conversation_id, {title_col}, {uris_col}, {parent_col}, {agent_col}, last_modified_time \
+                     FROM conversation_summaries WHERE conversation_id = ?1"
+                );
+                let Ok(mut pk_st) = conn.prepare(&pk_sql) else {
+                    return DbRefresh::TransientError;
+                };
+                for id in missing_ids {
+                    match pk_st.query_row([id], |r| Ok(read_summary_row(r))) {
+                        Ok((rid, srow, row_wm)) => {
+                            advance_watermark(&mut new_wm, row_wm, &mut wm_ok);
+                            if !rid.is_empty() {
+                                upserts.insert(rid, srow);
+                            }
+                        }
+                        Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                        Err(_) => return DbRefresh::TransientError,
+                    }
+                }
+            }
+            let non_unique_or_empty_rows = total_seen.saturating_sub(live_ids.len());
+            // If the previously-newest row was deleted, lower the watermark to the current table
+            // maximum (1 index seek via `last_modified_time` index) so subsequent writes below
+            // the deleted timestamp are never skipped.
+            if wm_ok {
+                match conn.query_row("SELECT MAX(last_modified_time) FROM conversation_summaries", [], |r| {
+                    Ok(r.get_ref(0).ok().and_then(parse_summary_watermark))
+                }) {
+                    Ok(table_max) => new_wm = table_max,
+                    Err(_) => return DbRefresh::TransientError,
+                }
+            }
+            return DbRefresh::Incremental {
+                upserts,
+                live_ids: Some(live_ids),
+                watermark: wm_ok.then_some(new_wm).flatten(),
+                non_unique_or_empty_rows,
+            };
+        }
+
+        return DbRefresh::Incremental {
+            upserts,
+            live_ids: None,
+            watermark: wm_ok.then_some(new_wm).flatten(),
+            non_unique_or_empty_rows: prev_extra_rows,
+        };
+    }
+
+    let lmt_col = if has_lmt { "last_modified_time" } else { "NULL" };
+    let sql = format!(
+        "SELECT conversation_id, {title_col}, {uris_col}, {parent_col}, {agent_col}, {lmt_col} \
+         FROM conversation_summaries"
+    );
+    let Ok(mut st) = conn.prepare(&sql) else {
+        return DbRefresh::TransientError;
+    };
+    let Ok(mut rows_iter) = st.query([]) else {
+        return DbRefresh::TransientError;
+    };
+    let mut rows: HashMap<String, SummaryRow> = HashMap::new();
+    let mut total_seen = 0usize;
+    let mut max_wm: Option<SummaryWatermark> = None;
+    let mut wm_ok = has_lmt;
+    loop {
+        let row = match rows_iter.next() {
+            Ok(Some(r)) => r,
+            Ok(None) => break,
+            Err(_) => return DbRefresh::TransientError,
+        };
+        total_seen += 1;
+        let (id, srow, row_wm) = read_summary_row(row);
+        if has_lmt {
+            advance_watermark(&mut max_wm, row_wm, &mut wm_ok);
+        }
+        if id.is_empty() {
+            continue;
+        }
+        rows.entry(id).and_modify(|existing| merge_same_scan_row(existing, srow.clone())).or_insert(srow);
+    }
+    let non_unique_or_empty_rows = total_seen.saturating_sub(rows.len());
+    DbRefresh::Full { rows, watermark: (has_lmt && wm_ok).then_some(max_wm).flatten(), non_unique_or_empty_rows }
+}
+
+fn is_sqlite_transient(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(e, _)
+            if matches!(e.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+fn load_conv_db_cwd(path: &Path) -> Result<Option<String>, ()> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let conn = open_ro(path).map_err(|_| ())?;
+    match conn.query_row("SELECT data FROM trajectory_metadata_blob LIMIT 1", [], |r| r.get::<_, Vec<u8>>(0)) {
+        Ok(data) => Ok(extract_file_uri(&data)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(err) if is_sqlite_transient(&err) => Err(()),
+        Err(_) => Ok(None),
+    }
+}
+
+fn load_conv_db_steps(path: &Path, indices: &[i64]) -> Result<Vec<(i64, Option<DbStep>)>, ()> {
+    if indices.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !path.is_file() {
+        return Ok(indices.iter().map(|&idx| (idx, None)).collect());
+    }
+    let conn = open_ro(path).map_err(|_| ())?;
+    let mut st = match conn.prepare("SELECT metadata FROM steps WHERE idx = ?1") {
+        Ok(st) => st,
+        Err(err) if is_sqlite_transient(&err) => return Err(()),
+        Err(_) => return Ok(indices.iter().map(|&idx| (idx, None)).collect()),
+    };
+    let mut out = Vec::with_capacity(indices.len());
+    for &idx in indices {
+        match st.query_row([idx], |r| r.get::<_, Option<Vec<u8>>>(0)) {
+            Ok(Some(blob)) => out.push((idx, parse_step_metadata(&blob))),
+            Ok(None) | Err(rusqlite::Error::QueryReturnedNoRows) => out.push((idx, None)),
+            Err(err) if is_sqlite_transient(&err) => return Err(()),
+            Err(_) => out.push((idx, None)),
+        }
+    }
+    Ok(out)
 }
 
 enum ProtoVal<'a> {
