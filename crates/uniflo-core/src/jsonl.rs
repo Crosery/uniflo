@@ -664,10 +664,10 @@ fn truncate_history_fields(v: &mut Value, budget: usize) {
         Value::Object(map) => {
             for (key, value) in map.iter_mut() {
                 if matches!(key.as_str(), "content" | "thinking" | "error") {
-                    if let Value::String(text) = value {
-                        if text.len() > budget {
-                            text.truncate(budget);
-                        }
+                    if let Value::String(text) = value
+                        && text.len() > budget
+                    {
+                        text.truncate(budget);
                     }
                 } else {
                     truncate_history_fields(value, budget);
