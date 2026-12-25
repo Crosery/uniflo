@@ -317,6 +317,7 @@ async fn sessions(State(s): State<AppState>, Query(p): Query<ListParams>) -> Res
         return with_seq(&s.engine, hit.into_response());
     }
     let has_text = !q.text.is_empty();
+    let offload = has_text || limit > INLINE_LIST_LIMIT || snap.sorted.len() > INLINE_LIST_LIMIT;
     let flight_key = format!("sess:{}:{key_suffix}", snap.generation);
     let cache = s.cache.clone();
     let cache_key_save = cache_key.clone();
@@ -329,7 +330,7 @@ async fn sessions(State(s): State<AppState>, Query(p): Query<ListParams>) -> Res
                 let list: Vec<_> = hits.iter().map(|h| h.session).collect();
                 if ndjson { Ok(CachedBody::ndjson(list)) } else { CachedBody::json(&list) }
             };
-            let out = if has_text || limit > INLINE_LIST_LIMIT {
+            let out = if offload {
                 let _permit = permits.acquire_owned().await.ok();
                 match tokio::task::spawn_blocking(compute).await {
                     Ok(r) => r,

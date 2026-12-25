@@ -555,6 +555,10 @@ impl Engine {
 
     /// Runs inside [`Engine::run`]: ledger builds and follow-ups, price refresh and sync.
     pub(super) async fn usage_loop(self: Arc<Self>) {
+        // Initialize interval before any `.await` so cancelling/shutting down during `usage_restore`
+        // never tries to create a new timer against a shutting-down Tokio runtime.
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let (tx, mut rx) = mpsc::unbounded_channel::<UsageMsg>();
         let (built_tx, mut built_rx) = mpsc::unbounded_channel::<PathBuf>();
         let mut pending: Vec<PathBuf> = Vec::new();
@@ -574,8 +578,6 @@ impl Engine {
         let syncing = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut saved = Instant::now();
         let mut was_ready = self.usage_progress().ready;
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Progress only moves through this loop's own messages; counting it costs a pass over
         // every source, so it is not recounted on quiet ticks.
         let mut moved = false;

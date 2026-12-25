@@ -1762,12 +1762,13 @@ impl Engine {
         // Close the window between `index()` and the watcher becoming active.
         let _ = tx.send(Msg::Rescan);
 
-        spawn_ticker(tx.clone(), self.opts.rescan, || Msg::Rescan);
-        tokio::spawn(self.clone().usage_loop());
+        let mut bg_tasks = AbortOnDrop(Vec::new());
+        bg_tasks.0.push(spawn_ticker(tx.clone(), self.opts.rescan, || Msg::Rescan));
+        bg_tasks.0.push(tokio::spawn(self.clone().usage_loop()));
         if let Some(every) = self.opts.update_check {
             // Check once at start, then periodically; the fetch itself runs blocking.
             let _ = tx.send(Msg::UpdateTick);
-            spawn_ticker(tx.clone(), every, || Msg::UpdateTick);
+            bg_tasks.0.push(spawn_ticker(tx.clone(), every, || Msg::UpdateTick));
         }
         let me = self.clone();
         let probed = tokio::task::spawn_blocking(move || {
@@ -1778,7 +1779,7 @@ impl Engine {
         .await
         .unwrap_or_default();
         for i in probed {
-            spawn_ticker(tx.clone(), self.opts.live_poll, move || Msg::Live(i));
+            bg_tasks.0.push(spawn_ticker(tx.clone(), self.opts.live_poll, move || Msg::Live(i)));
         }
         let mut hot = tokio::time::interval(self.opts.hot_poll);
         let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -2165,10 +2166,24 @@ impl Engine {
     }
 }
 
-fn spawn_ticker(tx: mpsc::UnboundedSender<Msg>, every: Duration, make: impl Fn() -> Msg + Send + 'static) {
+struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            h.abort();
+        }
+    }
+}
+
+fn spawn_ticker(
+    tx: mpsc::UnboundedSender<Msg>,
+    every: Duration,
+    make: impl Fn() -> Msg + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let mut iv = tokio::time::interval(every);
+    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tokio::spawn(async move {
-        let mut iv = tokio::time::interval(every);
-        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         iv.tick().await;
         loop {
             iv.tick().await;
@@ -2176,7 +2191,7 @@ fn spawn_ticker(tx: mpsc::UnboundedSender<Msg>, every: Duration, make: impl Fn()
                 break;
             }
         }
-    });
+    })
 }
 
 #[cfg(test)]

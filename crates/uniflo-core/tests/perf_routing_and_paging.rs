@@ -411,7 +411,7 @@ async fn content_rev_is_strictly_monotonic_and_immune_to_live_probes() {
     );
 
     // Live probe status flip (Work -> Idle / pid gone) must NOT bump session_events_tag.
-    tokio::spawn(engine.clone().run());
+    let run_handle = tokio::spawn(engine.clone().run());
     *live_a.lock().unwrap() = Some(Vec::new());
     *sc_live.lock().unwrap() = Some(Vec::new());
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -425,6 +425,8 @@ async fn content_rev_is_strictly_monotonic_and_immune_to_live_probes() {
         "live probe must NOT bust session_events_tag"
     );
     assert_eq!(engine.session_events_tag("sc:s1").unwrap(), tag_sc_1, "live probe must NOT bust session_events_tag");
+    run_handle.abort();
+    let _ = run_handle.await;
 }
 
 // ---------------------------------------------------------------------------
@@ -526,7 +528,7 @@ async fn archive_lifecycle_and_rescan_gone_keep_routes_consistent() {
 
     // 4) `RescanDone(gone)`: remove file BEFORE Engine::run starts so rescan catches it as `gone`.
     std::fs::remove_file(&p_gone).unwrap();
-    tokio::spawn(engine.clone().run());
+    let run_handle = tokio::spawn(engine.clone().run());
     let deadline = Instant::now() + Duration::from_secs(3);
     while engine.session("btoy:rescan_gone").is_some() {
         assert!(Instant::now() < deadline, "rescan did not drop deleted source");
@@ -537,6 +539,8 @@ async fn archive_lifecycle_and_rescan_gone_keep_routes_consistent() {
         "RescanDone(gone) must remove deleted session from routes"
     );
     assert!(engine.session_events_tag("btoy:rescan_gone").is_none());
+    run_handle.abort();
+    let _ = run_handle.await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1039,6 +1043,7 @@ async fn parent_index_tracks_reparent_last_child_removal_and_tick_transitions() 
         "tick() staleness transition must NOT bust session_events_tag"
     );
     run_handle.abort();
+    let _ = run_handle.await;
 
     // Remove `kid` completely: r2 becomes empty with strictly higher rev.
     let rev_r2_before_rm = engine.parent_rev("btoy:r2");

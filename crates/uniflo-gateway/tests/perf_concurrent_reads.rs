@@ -337,12 +337,33 @@ fn jline(v: Value) -> String {
     format!("{v}\n")
 }
 
-async fn bind_gateway(engine: Arc<Engine>) -> SocketAddr {
+struct BoundGateway {
+    addr: SocketAddr,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl BoundGateway {
+    async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.handle).await;
+    }
+}
+
+async fn bind_gateway(engine: Arc<Engine>) -> BoundGateway {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = uniflo_gateway::router_with(engine, GuardOptions::default(), Services::default());
-    tokio::spawn(uniflo_gateway::serve(listener, router, std::future::pending()));
-    addr
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = uniflo_gateway::serve(listener, router, async move {
+            let _ = rx.await;
+        })
+        .await;
+    });
+    BoundGateway { addr, shutdown: Some(tx), handle }
 }
 
 // ---------------------------------------------------------------------------
@@ -401,7 +422,8 @@ async fn parent_query_parsing_equivalence_and_last_child_removal() {
         },
     );
     engine.index();
-    let addr = bind_gateway(engine.clone()).await;
+    let gw = bind_gateway(engine.clone()).await;
+    let addr = gw.addr;
 
     // 1) `?q=&parent=gtoy:root1` and `?q=%20&parent=gtoy:root1` must NOT drop `parent`!
     let r_plain = get(addr, "/v1/sessions?parent=gtoy:root1").await;
@@ -435,7 +457,7 @@ async fn parent_query_parsing_equivalence_and_last_child_removal() {
     assert_eq!(String::from_utf8_lossy(&r_ndjson.body).lines().count(), 2);
 
     // 3) Child mutation (including status_reason-only change via live probe) must update ?parent=.
-    tokio::spawn(engine.clone().run());
+    let run_handle = tokio::spawn(engine.clone().run());
     // Live probe switches from explicit live Work (reason="live") to no live override while
     // still keeping Work status from tracker -> status_reason changes while status stays Work!
     *live.lock().unwrap() = Some(vec![LiveSession { id: "child1".into(), pid: 4242, status: None }]);
@@ -471,6 +493,10 @@ async fn parent_query_parsing_equivalence_and_last_child_removal() {
     engine.notify_path(p_c3).await;
     let r_reborn = get(addr, "/v1/sessions?parent=gtoy:root1").await;
     assert_eq!(keys(&r_reborn), vec!["gtoy:child3"]);
+
+    run_handle.abort();
+    let _ = run_handle.await;
+    gw.shutdown().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -498,7 +524,8 @@ async fn events_flight_key_isolates_concurrent_generations() {
         EngineOptions { cache_path: None, data_dir: None, usage: false, ..Default::default() },
     );
     engine.index();
-    let addr = bind_gateway(engine.clone()).await;
+    let gw = bind_gateway(engine.clone()).await;
+    let addr = gw.addr;
 
     // Launch v1 request and wait deterministically until it is blocked inside `history()`.
     let req_v1 = tokio::spawn(async move { get(addr, "/v1/sessions/bar:s1/events?limit=10").await });
@@ -520,6 +547,7 @@ async fn events_flight_key_isolates_concurrent_generations() {
     assert_eq!(r_v2.status, 200);
     let body_v2 = r_v2.json();
     assert_eq!(body_v2["events"][0]["text"], "version-2");
+    gw.shutdown().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -557,7 +585,8 @@ async fn events_and_stream_preserve_256kb_utf8_payload_without_1024_truncation()
         },
     );
     engine.index();
-    let addr = bind_gateway(engine.clone()).await;
+    let gw = bind_gateway(engine.clone()).await;
+    let addr = gw.addr;
 
     // Subscribe SSE with max_text=262144 BEFORE appending the 60KB message.
     let mut sse = open_sse(addr, "/v1/stream?max_text=262144&session=gtoy:bigtext").await;
@@ -602,6 +631,8 @@ async fn events_and_stream_preserve_256kb_utf8_payload_without_1024_truncation()
         def_len > 30_000 && def_len <= uniflo_gateway::DEFAULT_MAX_TEXT,
         "default max_text must truncate at 32KB, not 1024B (got {def_len})"
     );
+    drop(sse);
+    gw.shutdown().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -674,7 +705,8 @@ async fn scale_8500_sessions_12_writers_concurrent_http_and_sse_stress() {
     assert_eq!(report.sessions, SCALE_SESSIONS + WRITER_COUNT + 1);
     engine.index_usage();
     let run_handle = tokio::spawn(engine.clone().run());
-    let addr = bind_gateway(engine.clone()).await;
+    let gw = bind_gateway(engine.clone()).await;
+    let addr = gw.addr;
     // Wait until `run()`'s `usage_restore` has installed restored ledgers before timing steady-state reads.
     let usage_deadline = Instant::now() + Duration::from_secs(5);
     while !engine.usage_progress().ready {
@@ -840,6 +872,7 @@ async fn scale_8500_sessions_12_writers_concurrent_http_and_sse_stress() {
         }
     }
     assert!(seen_replayed > 0);
+    drop(sse_since);
 
     parent_lats.sort();
     other_lats.sort();
@@ -850,7 +883,10 @@ async fn scale_8500_sessions_12_writers_concurrent_http_and_sse_stress() {
         parent_lats.len(),
         other_lats.len()
     );
+    run_handle.abort();
+    let _ = run_handle.await;
+    gw.shutdown().await;
+    tokio::task::yield_now().await;
     assert!(parent_p95 < Duration::from_millis(50), "?parent= p95 exceeded 50ms: {parent_p95:?}");
     assert!(other_p95 < Duration::from_millis(200), "concurrent read p95 exceeded 200ms: {other_p95:?}");
-    run_handle.abort();
 }
