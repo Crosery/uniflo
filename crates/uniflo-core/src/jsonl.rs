@@ -667,7 +667,11 @@ fn truncate_history_fields(v: &mut Value, budget: usize) {
                     if let Value::String(text) = value
                         && text.len() > budget
                     {
-                        text.truncate(budget);
+                        let mut end = budget;
+                        while end > 0 && !text.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        text.truncate(end);
                     }
                 } else {
                     truncate_history_fields(value, budget);
@@ -851,6 +855,15 @@ mod tests {
     use serde::Deserialize;
     use std::io::Write;
     use uniflo_schema::Status;
+
+    #[test]
+    fn history_text_budget_truncates_utf8_on_a_character_boundary() {
+        let mut value = serde_json::json!({"content": "中文🙂尾"});
+        truncate_history_fields(&mut value, 5);
+        let text = value["content"].as_str().unwrap();
+        assert!(text.is_char_boundary(text.len()));
+        assert!(text.len() <= 5);
+    }
 
     /// Minimal decoder: `{"t":"u"|"a"|"end"|"meta", "id", "x", "ts"}`; state counts lines.
     struct Toy {
