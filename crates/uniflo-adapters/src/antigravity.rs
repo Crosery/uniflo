@@ -1073,6 +1073,54 @@ impl LineDecoder for Antigravity {
         out
     }
 
+    fn estimate_events(&self, v: &Value) -> Option<usize> {
+        let ty = str_of(v, "type").unwrap_or("");
+        let status = str_of(v, "status").unwrap_or("");
+        let running = status == "RUNNING";
+        match ty {
+            "USER_INPUT" | "ERROR_MESSAGE" => Some(1),
+            "PLANNER_RESPONSE" => {
+                let calls = v.get("tool_calls").and_then(Value::as_array).map_or(0, Vec::len);
+                let canceled = matches!(status, "CANCELED" | "CANCELLED");
+                let count = usize::from(has_text(v.get("thinking")))
+                    + usize::from(has_text(v.get("content")))
+                    + calls
+                    + usize::from(!running && has_inline_tokens(v))
+                    + usize::from(canceled || (calls == 0 && status == "DONE"));
+                if count == 0 && !running && v.get("step_index").and_then(Value::as_i64).unwrap_or(-1) >= 0 {
+                    // Rare empty non-running planner step could still carry DB-only usage.
+                    None
+                } else {
+                    Some(count)
+                }
+            }
+            "CHECKPOINT" => Some(1 + usize::from(!running && has_inline_tokens(v))),
+            ty if SYSTEM_STEPS.contains(&ty) => Some(1),
+            "" => Some(0),
+            _ => Some(1),
+        }
+    }
+
+    fn prepare_batch(&self, src: &Path, records: &[&Value]) {
+        let mut steps = Vec::new();
+        for v in records {
+            let ty = str_of(v, "type").unwrap_or("");
+            if ty != "PLANNER_RESPONSE" && ty != "CHECKPOINT" {
+                continue;
+            }
+            let Some(step) = v.get("step_index").and_then(Value::as_i64).filter(|&s| s >= 0) else {
+                continue;
+            };
+            let running = str_of(v, "status") == Some("RUNNING");
+            if !running || needs_model_from_db(v) {
+                steps.push(step);
+            }
+        }
+        if !steps.is_empty() {
+            let _ = self.prefetch_steps(src, &steps);
+        }
+    }
+
     fn decode(&self, v: &Value, cx: &mut Cx<'_, Links>) {
         let step = v.get("step_index").and_then(Value::as_i64).unwrap_or(-1);
         let t = v.get("created_at").and_then(ts).unwrap_or(0);
@@ -1265,6 +1313,46 @@ fn fnv_summary(title: Option<&(u8, String)>, cwd: Option<&str>, parent: Option<&
 
 fn u64_of(v: &Value, key: &str) -> Option<u64> {
     v.get(key).and_then(Value::as_u64)
+}
+
+/// Zero-allocation equivalent of `!text_of(v.unwrap_or(&Value::Null)).is_empty()`.
+fn has_text(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(items)) => items.iter().any(|item| match item {
+            Value::String(s) => !s.is_empty(),
+            Value::Object(o) => {
+                if let Some(t) = o.get("text").and_then(Value::as_str) {
+                    !t.is_empty()
+                } else if let Some(c) = o.get("content") {
+                    has_text(Some(c))
+                } else {
+                    o.get("type").and_then(Value::as_str).is_some()
+                }
+            }
+            _ => false,
+        }),
+        Some(_) => true,
+    }
+}
+
+/// Zero-allocation equivalent of `PendingUsage::from_json(...).has_any_tokens()`.
+fn has_inline_tokens(v: &Value) -> bool {
+    u64_of(v, "input_tokens").is_some()
+        || u64_of(v, "output_tokens").is_some()
+        || u64_of(v, "cache_read_tokens").is_some()
+        || u64_of(v, "cache_write_tokens").is_some()
+        || u64_of(v, "thinking_output_tokens").is_some()
+        || u64_of(v, "thinking_tokens").is_some()
+}
+
+/// Whether `resolve_step` needs `conversations/<id>.db` to determine the model name.
+fn needs_model_from_db(v: &Value) -> bool {
+    match str_of(v, "model").map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => raw.starts_with("MODEL_PLACEHOLDER_") && resolve_placeholder_model(raw).is_none(),
+        None => true,
+    }
 }
 
 fn build_usage(inl: &PendingUsage, db: Option<&DbUsage>, model: Option<String>) -> Usage {

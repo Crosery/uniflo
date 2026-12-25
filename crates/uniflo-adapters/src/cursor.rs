@@ -57,6 +57,34 @@ impl CursorAgent {
             records.push((id, Record::Meta(m)));
         }
     }
+
+    fn read_ide_history(
+        &self,
+        session_id: &str,
+        q: &HistoryQuery,
+        need_more: bool,
+    ) -> Result<(Vec<Event>, Option<u64>)> {
+        let (batch, _) = self.ide.read(&HashSet::new(), Some(session_id))?;
+        let mut evs: Vec<Event> = batch
+            .items
+            .into_iter()
+            .filter_map(|(_, r)| match r {
+                Record::Event(e) => Some(e),
+                Record::Meta(_) => None,
+            })
+            .filter(|e| q.before.is_none_or(|b| e.pos.unwrap_or(0) < b))
+            .collect();
+        let skip = evs.len().saturating_sub(q.limit.max(1));
+        let page = evs.split_off(skip);
+        let next_before = if need_more {
+            let first = page.first().and_then(|e| e.pos);
+            let more = first.is_some_and(|pos| pos > 0 && evs.iter().any(|e| e.pos.unwrap_or(0) < pos));
+            first.filter(|_| more)
+        } else {
+            None
+        };
+        Ok((page, next_before))
+    }
 }
 
 /// Transcript cursor: the transcript's own state plus the store signature its metadata was
@@ -127,18 +155,14 @@ impl Adapter for CursorAgent {
         if !self.is_ide(src) {
             return self.transcripts.history(src, session_id, q);
         }
-        let (batch, _) = self.ide.read(&HashSet::new(), Some(session_id))?;
-        let mut evs: Vec<Event> = batch
-            .items
-            .into_iter()
-            .filter_map(|(_, r)| match r {
-                Record::Event(e) => Some(e),
-                Record::Meta(_) => None,
-            })
-            .filter(|e| q.before.is_none_or(|b| e.pos.unwrap_or(0) < b))
-            .collect();
-        let skip = evs.len().saturating_sub(q.limit.max(1));
-        Ok(evs.split_off(skip))
+        self.read_ide_history(session_id, q, false).map(|(evs, _)| evs)
+    }
+
+    fn history_page(&self, src: &Path, session_id: &str, q: &HistoryQuery) -> Result<(Vec<Event>, Option<u64>)> {
+        if !self.is_ide(src) {
+            return self.transcripts.history_page(src, session_id, q);
+        }
+        self.read_ide_history(session_id, q, true)
     }
 
     fn read_all(&self, src: &Path, sessions: &[String], sink: &mut dyn FnMut(&str, Record)) -> Result<SrcCursor> {

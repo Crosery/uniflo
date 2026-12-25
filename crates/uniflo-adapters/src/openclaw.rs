@@ -359,6 +359,49 @@ impl OpenClaw {
         let base = id.split("-topic-").next().unwrap_or(id);
         c.query_row("SELECT 1 FROM transcript_events WHERE session_id=?1 LIMIT 1", [base], |_| Ok(())).is_ok()
     }
+
+    fn read_db_history(
+        &self,
+        src: &Path,
+        session_id: &str,
+        q: &HistoryQuery,
+        need_more: bool,
+    ) -> Result<(Vec<Event>, Option<u64>)> {
+        let s = Store::open(src)?;
+        let before = q.before.map_or(i64::MAX, |b| b.min(i64::MAX as u64) as i64);
+        let vis: Vec<i64> = s.visible(session_id)?.into_iter().filter(|seq| *seq < before).collect();
+        let mut batch = Batch::default();
+        s.decode(self.pi(), src, session_id, &vis[vis.len().saturating_sub(q.limit.max(1))..], &mut batch)?;
+        let page: Vec<Event> = batch
+            .items
+            .into_iter()
+            .filter_map(|(_, r)| match r {
+                Record::Event(e) => Some(e),
+                Record::Meta(_) => None,
+            })
+            .collect();
+        let next_before = if need_more {
+            let first = page.first().and_then(|e| e.pos);
+            let more = match first {
+                Some(0) | None => false,
+                Some(pos) => {
+                    let pos_i64 = pos.min(i64::MAX as u64) as i64;
+                    match vis.iter().copied().rev().find(|&seq| seq < pos_i64) {
+                        Some(seq) => {
+                            let mut probe = Batch::default();
+                            s.decode(self.pi(), src, session_id, &[seq], &mut probe)?;
+                            probe.items.iter().any(|(_, r)| matches!(r, Record::Event(_)))
+                        }
+                        None => false,
+                    }
+                }
+            };
+            first.filter(|_| more)
+        } else {
+            None
+        };
+        Ok((page, next_before))
+    }
 }
 
 impl Adapter for OpenClaw {
@@ -407,19 +450,14 @@ impl Adapter for OpenClaw {
         if !self.is_db(src) {
             return self.legacy.history(src, session_id, q);
         }
-        let s = Store::open(src)?;
-        let before = q.before.map_or(i64::MAX, |b| b.min(i64::MAX as u64) as i64);
-        let vis: Vec<i64> = s.visible(session_id)?.into_iter().filter(|q| *q < before).collect();
-        let mut batch = Batch::default();
-        s.decode(self.pi(), src, session_id, &vis[vis.len().saturating_sub(q.limit.max(1))..], &mut batch)?;
-        Ok(batch
-            .items
-            .into_iter()
-            .filter_map(|(_, r)| match r {
-                Record::Event(e) => Some(e),
-                Record::Meta(_) => None,
-            })
-            .collect())
+        self.read_db_history(src, session_id, q, false).map(|(evs, _)| evs)
+    }
+
+    fn history_page(&self, src: &Path, session_id: &str, q: &HistoryQuery) -> Result<(Vec<Event>, Option<u64>)> {
+        if !self.is_db(src) {
+            return self.legacy.history_page(src, session_id, q);
+        }
+        self.read_db_history(src, session_id, q, true)
     }
 
     fn read_all(&self, src: &Path, ids: &[String], sink: &mut dyn FnMut(&str, Record)) -> Result<Cursor> {

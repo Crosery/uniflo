@@ -25,4 +25,4 @@ tracing.workspace = true
 [dev-dependencies]
 rusqlite.workspace = true
 tempfile.workspace = true
-uniflo-adapters = { workspace = true, features = ["claude", "codex", "opencode", "pi"] }
+uniflo-adapters = { workspace = true, features = ["antigravity", "claude", "codex", "opencode", "pi"] }

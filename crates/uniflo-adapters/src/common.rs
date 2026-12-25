@@ -248,6 +248,10 @@ impl<D: Sidecar> Adapter for WithSidecars<D> {
         self.inner.history(src, session_id, q)
     }
 
+    fn history_page(&self, src: &Path, session_id: &str, q: &HistoryQuery) -> Result<(Vec<Event>, Option<u64>)> {
+        self.inner.history_page(src, session_id, q)
+    }
+
     fn cleanup_targets(&self, src: &Path, id: &str) -> Option<Vec<PathBuf>> {
         self.inner.cleanup_targets(src, id)
     }
@@ -436,5 +440,98 @@ mod tests {
         assert_eq!(after_ts_prefix("2026-09-06T06-41-13-422Z_pad_mtpfre9k_w2uu8q"), Some("pad_mtpfre9k_w2uu8q"));
         assert_eq!(after_ts_prefix("SpecAxis"), None);
         assert_eq!(after_ts_prefix("agent_x"), None);
+    }
+
+    #[test]
+    fn with_sidecars_history_page_forwards_single_pass() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use uniflo_core::{Cx, SourceId};
+        use uniflo_schema::Body;
+
+        struct CountingSidecar {
+            root: PathBuf,
+            prepare_calls: Arc<AtomicUsize>,
+            decode_calls: Arc<AtomicUsize>,
+            estimate_calls: Arc<AtomicUsize>,
+        }
+
+        impl LineDecoder for CountingSidecar {
+            type State = ();
+            fn info(&self) -> HarnessInfo {
+                HarnessInfo { id: "cside", name: "CountingSidecar" }
+            }
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.root.clone()]
+            }
+            fn is_source(&self, path: &Path) -> bool {
+                path.starts_with(&self.root) && path.extension().is_some_and(|e| e == "jsonl")
+            }
+            fn identify(&self, path: &Path) -> Option<SourceId> {
+                Some(SourceId { id: path.file_stem()?.to_str()?.to_owned(), parent: None })
+            }
+            fn estimate_events(&self, record: &Value) -> Option<usize> {
+                self.estimate_calls.fetch_add(1, Ordering::Relaxed);
+                Some(usize::from(record.get("text").is_some()))
+            }
+            fn prepare_batch(&self, _src: &Path, _records: &[&Value]) {
+                self.prepare_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            fn decode(&self, record: &Value, cx: &mut Cx<'_, ()>) {
+                self.decode_calls.fetch_add(1, Ordering::Relaxed);
+                if let Some(t) = record.get("text").and_then(Value::as_str) {
+                    cx.emit_at(1, Body::UserMessage { text: t.to_owned(), synthetic: false });
+                }
+            }
+        }
+
+        impl Sidecar for CountingSidecar {
+            fn transcript_of(&self, _path: &Path) -> Option<PathBuf> {
+                None
+            }
+            fn sidecars(&self, _src: &Path) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn sidecar(&self, _src: &Path, _state: &mut Self::State) -> Vec<Record> {
+                Vec::new()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("s1.jsonl");
+        let mut body = String::from("{\"meta\":true}\n\n");
+        for i in 0..10 {
+            body.push_str(&format!("{{\"text\":\"m{i}\"}}\n"));
+        }
+        std::fs::write(&src, body).unwrap();
+
+        let prepare_calls = Arc::new(AtomicUsize::new(0));
+        let decode_calls = Arc::new(AtomicUsize::new(0));
+        let estimate_calls = Arc::new(AtomicUsize::new(0));
+        let adapter = WithSidecars::new(CountingSidecar {
+            root: dir.path().to_path_buf(),
+            prepare_calls: prepare_calls.clone(),
+            decode_calls: decode_calls.clone(),
+            estimate_calls: estimate_calls.clone(),
+        });
+
+        let (page, next) = adapter.history_page(&src, "s1", &HistoryQuery { before: None, limit: 4 }).unwrap();
+        assert_eq!(page.len(), 4);
+        assert_eq!(next, page[0].pos);
+        assert_eq!(
+            prepare_calls.load(Ordering::SeqCst),
+            1,
+            "WithSidecars::history_page must forward to single-pass JsonlAdapter::history_page (not call history twice)"
+        );
+        assert_eq!(decode_calls.load(Ordering::SeqCst), 4, "zero double-decode with estimate_events");
+        assert!(estimate_calls.load(Ordering::SeqCst) >= 5, "boundary line probed via estimate_events");
+
+        // Reaching file head past meta/blank prefix yields next_before == None in a single pass.
+        prepare_calls.store(0, Ordering::SeqCst);
+        let (all, end_next) = adapter.history_page(&src, "s1", &HistoryQuery { before: None, limit: 20 }).unwrap();
+        assert_eq!(all.len(), 10);
+        assert!(all[0].pos.unwrap() > 0);
+        assert_eq!(end_next, None);
+        assert_eq!(prepare_calls.load(Ordering::SeqCst), 1);
     }
 }
