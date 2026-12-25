@@ -58,6 +58,11 @@ pub trait LineDecoder: Send + Sync + 'static {
 
     fn decode(&self, record: &Value, cx: &mut Cx<'_, Self::State>);
 
+    /// Optional budget for presentation-only text while decoding history pages.
+    fn history_text_budget(&self) -> Option<usize> {
+        None
+    }
+
     /// End of a contiguous run of records (one read window): emit what is still open, e.g. a
     /// message streamed as fragments. `more`: the window is a history page ending where a
     /// newer page begins, so nothing open continues past it and it is complete; otherwise
@@ -547,7 +552,15 @@ impl<D: LineDecoder> Adapter for JsonlAdapter<D> {
         let mut estimate = 0usize;
         while let Some((pos, raw)) = rev.next_line()? {
             let trimmed = trim_line(&raw);
-            let parsed = if trimmed.is_empty() { None } else { serde_json::from_slice::<Value>(trimmed).ok() };
+            let parsed = if trimmed.is_empty() {
+                None
+            } else {
+                let mut value = serde_json::from_slice::<Value>(trimmed).ok();
+                if let (Some(v), Some(budget)) = (&mut value, self.decoder.history_text_budget()) {
+                    truncate_history_fields(v, budget);
+                }
+                value
+            };
             if estimate >= limit {
                 let boundary = match (&parsed, lines.last().and_then(|(_, newer)| newer.as_ref())) {
                     (Some(prev), Some(newer)) => self.decoder.page_start(prev, newer),
@@ -644,6 +657,26 @@ impl<D: LineDecoder> Adapter for JsonlAdapter<D> {
 
 fn to_state<S: Serialize>(s: &S) -> Value {
     serde_json::to_value(s).unwrap_or(Value::Null)
+}
+
+fn truncate_history_fields(v: &mut Value, budget: usize) {
+    match v {
+        Value::Object(map) => {
+            for (key, value) in map.iter_mut() {
+                if matches!(key.as_str(), "content" | "thinking" | "error") {
+                    if let Value::String(text) = value {
+                        if text.len() > budget {
+                            text.truncate(budget);
+                        }
+                    }
+                } else {
+                    truncate_history_fields(value, budget);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| truncate_history_fields(item, budget)),
+        _ => {}
+    }
 }
 
 fn number_positions(records: &mut [Record]) {

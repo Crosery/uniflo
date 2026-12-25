@@ -668,6 +668,10 @@ impl LineDecoder for Antigravity {
             }
         }
     }
+
+    fn history_text_budget(&self) -> Option<usize> {
+        Some(8 * 1024)
+    }
 }
 
 impl Sidecar for Antigravity {
