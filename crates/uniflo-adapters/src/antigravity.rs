@@ -670,7 +670,7 @@ impl LineDecoder for Antigravity {
     }
 
     fn history_text_budget(&self) -> Option<usize> {
-        Some(8 * 1024)
+        Some(1024)
     }
 }
 
