@@ -28,6 +28,7 @@ struct Mock {
     url: String,
     reply: Arc<Mutex<(u16, String)>>,
     hits: Arc<AtomicUsize>,
+    pricing_get: Arc<AtomicUsize>,
 }
 
 impl Mock {
@@ -36,13 +37,27 @@ impl Mock {
         let url = format!("http://{}/api.json", l.local_addr().unwrap());
         let reply = Arc::new(Mutex::new((200, "{}".to_owned())));
         let hits = Arc::new(AtomicUsize::new(0));
+        let pricing_get = Arc::new(AtomicUsize::new(0));
+        let req = pricing_get.clone();
         let (r, h) = (reply.clone(), hits.clone());
         std::thread::spawn(move || {
             for s in l.incoming().flatten() {
                 let mut rd = BufReader::new(&s);
+                // A loopback readiness probe may close before sending any bytes.
+                // Still count every nonempty request, even if it is malformed.
                 let mut line = String::new();
-                while rd.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                let first = rd.read_line(&mut line);
+                if matches!(first, Ok(0)) || (first.is_err() && line.is_empty()) {
+                    continue;
+                }
+                if line.starts_with("GET /api.json ") {
+                    req.fetch_add(1, Ordering::SeqCst);
+                }
+                while !line.is_empty() && line != "\r\n" {
                     line.clear();
+                    if rd.read_line(&mut line).is_err() {
+                        break;
+                    }
                 }
                 h.fetch_add(1, Ordering::SeqCst);
                 let (status, body) = r.lock().unwrap().clone();
@@ -53,7 +68,7 @@ impl Mock {
                 let _ = (&s).write_all(head.as_bytes()).and_then(|_| (&s).write_all(body.as_bytes()));
             }
         });
-        Mock { url, reply, hits }
+        Mock { url, reply, hits, pricing_get }
     }
 
     fn set(&self, status: u16, body: Value) {
@@ -63,6 +78,22 @@ impl Mock {
     fn hits(&self) -> usize {
         self.hits.load(Ordering::SeqCst)
     }
+}
+
+#[test]
+fn price_mock_distinguishes_connections_from_requests() {
+    let h = Mock::start();
+    let addr = h.url.strip_prefix("http://").unwrap().split('/').next().unwrap();
+    let mut probe = TcpStream::connect(addr).unwrap();
+    probe.shutdown(std::net::Shutdown::Write).unwrap();
+    probe.read_to_end(&mut Vec::new()).unwrap();
+    assert_eq!(h.hits(), 0, "opening a socket is not an HTTP request");
+    let mut client = TcpStream::connect(addr).unwrap();
+    write!(client, "GET /api.json HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+    let mut body = String::new();
+    client.read_to_string(&mut body).unwrap();
+    assert!(body.starts_with("HTTP/1.1 200"));
+    assert_eq!(h.hits(), 1);
 }
 
 /// models.dev shape with Anthropic models `claude-test-m` and `claude-test-o`.
@@ -378,10 +409,17 @@ fn no_price_sync_sends_no_request() {
         let d = h.daemon(&["--no-price-sync", "--price-sync-delay", "0"]);
         assert!(h.json(Some(&d), &["pricing", "--json"])["sync_enabled"] == false);
         std::thread::sleep(Duration::from_secs(3));
-        assert_eq!(h.mock.hits(), 0, "--no-price-sync must not fetch");
+        assert_eq!(
+            h.mock.hits(),
+            0,
+            "--no-price-sync must not fetch: catalog GETs={}",
+            h.mock.pricing_get.load(Ordering::SeqCst)
+        );
+        assert!(!h.pricing_dir().join("catalog.json").exists());
     }
     // Control: the same daemon without the flag fetches right away.
     let _d = h.daemon(&["--price-sync-delay", "0"]);
     wait("first automatic sync", Duration::from_secs(10), || h.mock.hits() > 0);
+    assert!(h.mock.pricing_get.load(Ordering::SeqCst) > 0);
     wait("catalog written", Duration::from_secs(10), || h.pricing_dir().join("catalog.json").exists());
 }

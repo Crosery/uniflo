@@ -467,3 +467,23 @@ fn mid_file_model_switch_is_reconciled_by_usage_build_and_session_usage_reads_pe
     engine.index_usage();
     assert_eq!(engine.session("mtoy:big").unwrap().model.as_deref(), Some("model-new"));
 }
+
+#[test]
+fn snapshot_wire_is_v1_omits_pid_and_restores_without_read_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache/index.json");
+    let h = setup(Some(cache.clone()), Some(dir));
+    h.append("active.jsonl", &line("u", "你好"));
+    *h.live.lock().unwrap() = Some(vec![LiveSession { id: "active".into(), pid: 4242, status: None }]);
+    h.engine.index();
+    h.engine.save_cache().unwrap();
+    let old: uniflo_core::cache::CacheFile = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+    let mut want = h.engine.session("toy:active").unwrap();
+    assert_eq!(want.pid.take(), Some(4242));
+    assert_eq!(old.sources[0].sessions[0].session, want);
+    let Harness { dir, .. } = h;
+    let restored = setup(Some(cache), Some(dir));
+    let report = restored.engine.index();
+    assert_eq!((report.restored, report.read, report.sessions), (1, 0, 1));
+    assert_eq!(restored.engine.session("toy:active").unwrap().pid, None);
+}

@@ -389,3 +389,30 @@ async fn guard_blocks_foreign_hosts_origins_and_missing_tokens() {
     assert_eq!(ok.header("access-control-allow-origin"), Some("http://localhost:5173"));
     assert_eq!(ok.header("access-control-expose-headers"), Some("x-uniflo-seq"));
 }
+
+/// A bounded forward lookahead must never drop a late replacement. Include all
+/// events at the last selected position, not just the first block at that byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oldest_keeps_distant_upserts_and_position_groups_on_both_transports() {
+    let s = start(GuardOptions::default()).await;
+    let url = "/v1/sessions/claude:sess-1/events?oldest=true&limit=2&max_text=0";
+    let original = get(s.addr, url, &[]).await.json();
+    let padding = user("far", &"z".repeat(1024 * 8));
+    append(&s.file, &padding.repeat(640));
+    append(&s.file, &user("u0", "corrected 中文"));
+    append(&s.file, &assistant("a0", "late block"));
+    let page = get(s.addr, url, &[]).await.json();
+    let events = page["events"].as_array().unwrap();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["text"], "corrected 中文");
+    assert_eq!(events[1]["text"], "late block");
+    assert_eq!(events[2]["kind"], "turn_end");
+    for (i, ev) in events.iter().enumerate() {
+        assert_eq!(ev["id"], original["events"][i]["id"]);
+        assert_eq!(ev["pos"], original["events"][i]["pos"]);
+    }
+    let nd = get(s.addr, &format!("{url}&format=ndjson"), &[]).await;
+    let lines: Vec<Value> =
+        serde_json::Deserializer::from_slice(&nd.body).into_iter().collect::<Result<_, _>>().unwrap();
+    assert_eq!(lines, *events);
+}

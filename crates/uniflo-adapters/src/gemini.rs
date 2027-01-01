@@ -106,6 +106,13 @@ impl LineDecoder for Gemini {
             }
             return;
         }
+        // A standalone rewind selects the CLI's active branch, not a new message.
+        // The archive keeps both sides of the rewind under their original ids.
+        if str_of(v, "$rewindTo").is_some_and(|id| !id.trim().is_empty())
+            && v.as_object().is_some_and(|fields| fields.len() == 1)
+        {
+            return;
+        }
         message(v, cx);
     }
 }
@@ -267,6 +274,43 @@ mod tests {
         // Usage contract: cached out of input, thoughts inside output.
         assert!(matches!(&h[4].body, Body::Usage(u)
             if (u.input, u.cache_read, u.output, u.reasoning) == (40, 60, 14, 9) && u.model.as_deref() == Some("gemini-x")));
+    }
+
+    #[test]
+    fn rewind_marker_is_not_a_message_and_does_not_erase_archived_turns() {
+        let fx = Fixture::new();
+        let a = adapter(&fx);
+        let lines = [
+            json!({"id":"q","type":"user","content":"first"}),
+            json!({"id":"a","type":"gemini","content":"answer"}),
+            json!({"$rewindTo":"q"}),
+            json!({"id":"q2","type":"user","content":"revised"}),
+        ];
+        let p = fx.write("tmp/proj/chats/session-r.jsonl", &lines.into_iter().map(l).collect::<String>());
+        let r = fx.index(&a, &p);
+        assert!(r.unknown.is_empty(), "{:?}", r.unknown);
+        assert_eq!(kinds(&r.events), ["user_message", "assistant_message", "turn_end", "user_message"]);
+        let h = a.history(&p, "session-r", &HistoryQuery { before: None, limit: 20 }).unwrap();
+        assert_eq!(h.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["q", "a", "a:end", "q2"]);
+    }
+
+    #[test]
+    fn rewind_marker_requires_a_standalone_nonempty_id_not_an_untyped_message() {
+        let fx = Fixture::new();
+        let a = adapter(&fx);
+        let lines = [
+            json!({"type":"user","id":"q","content":"question","$rewindTo":"q"}),
+            json!({"id":"m","content":"unknown"}),
+            json!({"type":"","$rewindTo":"q"}),
+            json!({"$rewindTo":"  "}),
+            json!({"$rewindTo":false}),
+            json!({"$set":{"messages":[{"$rewindTo":"q"}]}}),
+            json!({"$other":"q"}),
+        ];
+        let p = fx.write("tmp/proj/chats/session-u.jsonl", &lines.into_iter().map(l).collect::<String>());
+        let r = fx.index(&a, &p);
+        assert_eq!(kinds(&r.events), ["user_message"]);
+        assert_eq!(r.unknown, ["message.type="; 6]);
     }
 
     #[test]

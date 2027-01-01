@@ -933,6 +933,63 @@ async function runTraj() {
     `${seen ? seen - t0 : "-"} ms · ${before} → ${after} · ${JSON.stringify(dom)}`);
   report("[traj] an unfolded sub-agent row keeps its own cost", Math.abs(dom.kid - kidNow) < 1e-9, `${dom.kid} vs ${kidNow}`);
   report("[traj] no page errors", cdp.errors.length === 0, cdp.errors.slice(0, 3).join(" | "));
+  await checkTrajNavigation();
+}
+
+// The 30-turn search fixture is longer than the viewport. Walk up across a turn boundary
+// with the current row just below the sticky header, then navigate back via the detail pane.
+async function checkTrajNavigation() {
+  const key = "claude:search-target";
+  await load(`${api}/demo?token=${TOKEN}&select=${enc(key)}&tab=traj`);
+  await waitFor(`document.querySelectorAll('#tt .r-turn').length === 30`, 8_000, "long trajectory");
+  await click('[data-tact="expand"]');
+  await click('#tt tr[data-sel="s:claude:search-target#16"]');
+  const nav = await cdp.eval(`(async () => {
+    const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const el = s => document.querySelector(s);
+    await frame();
+    const wrap = el('#tt-wrap'), first = el('#tt tbody tr'), bar = el('.ov .b');
+    wrap.scrollTop += el('#tt tr.sel').getBoundingClientRect().top - el('#tt th').getBoundingClientRect().bottom;
+    const states = [];
+    for (const key of ['k', 'ArrowUp', 'k', 'next', 'prev']) {
+      if (key === 'next' || key === 'prev') el('[data-tact=' + key + ']').click();
+      else document.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+      await frame();
+      const row = el('#tt tr.sel'), r = row.getBoundingClientRect();
+      states.push({ id: row.dataset.sel, title: el('#ti h3').textContent, turn: el('.ov-turns .on')?.textContent,
+        bar: el('.ov .b.on')?.dataset.sel || '', visible: r.top >= el('#tt th').getBoundingClientRect().bottom - .5 &&
+          r.bottom <= el('#tt-wrap').getBoundingClientRect().bottom + .5 && document.querySelectorAll('#tt tr.sel').length === 1 });
+    }
+    return { stable: wrap.isConnected && first.isConnected && bar.isConnected, states };
+  })()`);
+  const step = `s:${key}#15`, reply = `i:${key}#15:0`;
+  const ids = ["t:16", reply, step, reply, step], titles = ["第 16 轮", "回复", "第 15 步", "回复", "第 15 步"];
+  report("[traj] navigation retains the table, rows and overview bars", nav.stable);
+  report("[traj] selected row stays visible below the sticky header", nav.states.every((s) => s.visible));
+  report("[traj] keyboard and detail controls move row, pane, turn and bar together across turns",
+    nav.states.every((s, i) => s.id === ids[i] && s.title === titles[i] && s.turn === (i ? "第 15 轮" : "第 16 轮") && s.bar === (ids[i] === step ? step : "")));
+  await click('[data-tact="collapse"]');
+  await click(`.ov .b[data-sel="${step}"]`);
+  report("[traj] overview click reveals a folded step", await cdp.eval(`document.querySelector('#tt tr.sel')?.dataset.sel === '${step}' && !!document.querySelector('#ti-formula')`));
+  report("[traj] no navigation errors", cdp.errors.length === 0, cdp.errors.slice(0, 3).join(" | "));
+  await viewport(390, 844, true);
+  try {
+    await load(`${api}/demo?token=${TOKEN}&select=${enc("claude:traj-1")}&tab=traj`);
+    await waitFor(`!!document.querySelector('#tt tr.r-step')`, 8_000, "phone trajectory");
+    await click("#tt tr.r-step td");
+    const visible = await cdp.eval(`(async () => {
+      const el = s => document.querySelector(s);
+      for (const act of ['', 'prev', 'next', 'next']) {
+        if (act) el('[data-tact=' + act + ']').click();
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const row = el('#tt tr.sel'), r = row.getBoundingClientRect(), pane = el('#ti').getBoundingClientRect();
+        if (document.elementFromPoint(r.left + 8, r.top + r.height / 2)?.closest('tr') !== row ||
+          r.bottom > pane.top + .5 || pane.bottom > innerHeight || !el('#ti h3')?.offsetHeight) return false;
+      }
+      return true;
+    })()`);
+    report("[traj] phone: selection and bottom detail pane remain visible together", visible && !cdp.errors.length);
+  } finally { await viewport(1480, 920); }
 }
 
 async function runFts() {

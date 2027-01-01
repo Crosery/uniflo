@@ -74,7 +74,11 @@ fn header_parent(p: &Path) -> Option<String> {
     })
 }
 
-/// Recursively find all transcript filenames under `dir` (excluding semantic edges).
+fn is_inbox(p: &Path) -> bool {
+    p.ends_with("inbox.jsonl") && p.ancestors().nth(2).is_some_and(|dir| dir.ends_with("session-artifacts"))
+}
+
+/// Recursively find all transcript filenames under `dir` (excluding sidecars).
 fn collect_subagents(dir: &Path, out: &mut Vec<String>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for entry in rd.flatten() {
@@ -82,6 +86,7 @@ fn collect_subagents(dir: &Path, out: &mut Vec<String>) {
         if path.is_dir() {
             collect_subagents(&path, out);
         } else if path.extension().is_some_and(|e| e == "jsonl")
+            && !is_inbox(&path)
             && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
             && stem != "semantic-edges"
             && !stem.contains('.')
@@ -125,6 +130,9 @@ impl LineDecoder for PrimeDecoder {
 
     /// Root sessions: the transcript and `session-artifacts/<id>/` (sub-agents, kernel state).
     fn cleanup_targets(&self, src: &Path) -> Option<Vec<PathBuf>> {
+        if is_inbox(src) {
+            return None;
+        }
         let stem = src.file_stem()?.to_str()?;
         let mut out = vec![src.to_path_buf()];
         let dir = src.parent()?;
@@ -136,6 +144,11 @@ impl LineDecoder for PrimeDecoder {
 
     fn identify(&self, p: &Path) -> Option<SourceId> {
         let stem = p.file_stem()?.to_str()?.to_owned();
+        // Keep monitoring the inbox for unknown records, but do not invent a child
+        // session: the JSONL driver emits a metadata patch for any parent.
+        if is_inbox(p) {
+            return Some(SourceId { id: stem, parent: None });
+        }
         let parent = header_parent(p).or_else(|| {
             let comps: Vec<&str> = p.iter().filter_map(|c| c.to_str()).collect();
             comps
@@ -195,7 +208,8 @@ impl LineDecoder for PrimeDecoder {
         if let Some(pc) = &self.procs {
             for p in pc.get() {
                 for f in &p.files {
-                    if self.is_source(f)
+                    if !is_inbox(f)
+                        && self.is_source(f)
                         && let Some(sid) = self.identify(f)
                         && claimed.insert(sid.id.clone())
                     {
@@ -209,6 +223,16 @@ impl LineDecoder for PrimeDecoder {
     }
 
     fn decode(&self, v: &Value, cx: &mut Cx<'_, ()>) {
+        if is_inbox(cx.src) {
+            // Prime's untyped InboxRecord::Counter is bookkeeping, not a message.
+            if !(v.as_object().is_some_and(|o| o.len() == 2)
+                && str_of(v, "kind") == Some("counter")
+                && v.get("nextId").is_some_and(Value::is_u64))
+            {
+                cx.unknown(format!("type={}", str_of(v, "type").unwrap_or("")));
+            }
+            return;
+        }
         let t = v.get("timestamp").and_then(ts).unwrap_or(0);
         let lid = str_of(v, "id").unwrap_or("").to_owned();
         match str_of(v, "type").unwrap_or("") {
@@ -307,6 +331,45 @@ mod tests {
 
     fn l(v: Value) -> String {
         format!("{v}\n")
+    }
+
+    #[test]
+    fn prime_inbox_counter_is_not_a_session_and_near_misses_still_alert() {
+        use uniflo_core::Adapter;
+
+        let fx = Fixture::new();
+        let a = JsonlAdapter::new(PrimeDecoder {
+            info: HarnessInfo { id: "prime", name: "Prime Agent" },
+            roots: vec![fx.root().join("sessions"), fx.root().join("session-artifacts")],
+            procs: None,
+        });
+        let counter = l(json!({"kind":"counter","nextId":0}));
+        let inbox = fx.write("session-artifacts/root/inbox.jsonl", &counter);
+        let out = a.read(&inbox, None).unwrap();
+        assert!(out.batch.unknown.is_empty(), "{:?}", out.batch.unknown);
+        assert!(out.batch.items.is_empty(), "even a parent patch would create a phantom session");
+        assert!(a.decoder.cleanup_targets(&inbox).is_none());
+        fx.write("session-artifacts/root/sub-a/child.jsonl", &l(json!({"type":"session","cwd":"/proj"})));
+        let mut workers = Vec::new();
+        collect_subagents(inbox.parent().unwrap(), &mut workers);
+        assert_eq!(workers, ["child"]);
+
+        let mut bad = l(json!({"kind":"counter","nextId":5}));
+        bad += &l(json!({"kind":"counter","nextId":-1}));
+        bad += &l(json!({"kind":"counter","nextId":"3"}));
+        bad += &l(json!({"kind":"counter","nextId":0,"type":""}));
+        bad += &l(json!({"kind":"counter","nextId":0,"message":{"role":"assistant"}}));
+        bad += &l(json!({"kind":"future","nextId":0}));
+        bad += &l(json!({"type":"future"}));
+        fx.append(&inbox, &bad);
+        let next = a.read(&inbox, Some(&out.cursor)).unwrap();
+        assert!(next.batch.items.is_empty());
+        assert_eq!(next.batch.unknown, ["type=", "type=", "type=", "type=", "type=", "type=future"]);
+
+        let p = fx.write("sessions/inbox.jsonl", &(l(json!({"type":"session","cwd":"/proj"})) + &counter));
+        let r = fx.index(&a, &p);
+        assert_eq!(r.unknown, ["type="]);
+        assert!(r.events.is_empty());
     }
 
     #[test]

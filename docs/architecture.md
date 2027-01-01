@@ -2,7 +2,7 @@
 
 > 守护进程如何从各 harness 的会话存储得到统一、实时的会话与事件流。
 
-状态：`current` · 更新：2026-12-12
+状态：`current` · 更新：2027-01-01
 
 ## 数据流
 
@@ -31,7 +31,8 @@ Gateway（axum）                       ← uniflo-gateway
 
 - **一个源 = 一个文件或一个数据库**，源里可以有多个会话（SQLite）或一个会话（JSONL）。
 - **冷启动只读头尾**：JSONL 源读开头 256 KB（元数据）+ 末尾 256 KB（最近状态），不解析全文；之后按字节偏移跟随。大文件历史通过反向逐行读取按 `before=pos` 分页。
-- **直接到最早事件**：`Engine::oldest` 经 `Adapter::read_all` 顺序读取目标会话，按位置保留最早一页并合并这些事件的后续覆盖；JSONL 按块读取，页外事件不保留在结果中。归档沿用归档解码路径。
+- **直接到最早事件**：`Engine::oldest` 默认经 `Adapter::read_all` 顺序读取目标会话，按位置保留最早一页并合并这些事件的后续覆盖；JSONL 按块读取，页外事件不保留在结果中。归档沿用归档解码路径。适配器可通过 `read_oldest` 提供等价实现。Claude 系列逐行读取到 EOF，页满后只解析身份字段，可能覆盖已选事件或无法判断时仍完整解码。只有声明 `independent_lines` 的无状态逐行格式才能倒序单次解码；片段合并及批预取格式继续走正序解码。
+- **目录补全**：dsh 压缩转录的工作目录可能在摘要窗口之间变化。摘要和独立 `scan` 仅看到采样结果。守护进程从用量账本现有的全读或恢复游标补全目录，恢复时仅额外校验不超过 256 KiB 的目录变更帧；仅相同单会话源、游标位置和文件版本一致且序号更高时修正，通知消费者更新会话，不重放历史事件。禁用用量时没有这一步。
 - **跟随**：偏移之后的新字节逐行解码；半行留到下次；文件变短或被重写视为重置，重新做头尾摘要。一次追平上限 16 MB，超过改走摘要。
 - **SQLite**：只读打开，按 rowid 读新行，未完成的 part/message 按主键重读；WAL 签名变化才触发读取。文件监听不报 `-shm`：任何连接打开库都会改写它（包括 Uniflo 自己的只读连接），提交一定会动 `-wal` 或库文件；跟随 `-shm` 会让每次读取触发下一次读取。
 - **热轮询**：每 200 ms 只对含 `work` 会话或一分钟内有更新的源调一次 `changed()`；只是进程还开着的空闲会话交给文件监听和 30 s 重扫。
@@ -183,6 +184,7 @@ agent（Claude Code、Codex…）──stdio JSON-RPC──► uniflo mcp（unif
 ## 并发与一致性
 
 - **无克隆快照发布**：引擎状态用 `RwLock<State>` 保护，每条会话存为 `Arc<Session>` 并带单调 `state_gen`；读路径经 `Engine::sessions_snapshot()` 共享按最近活动预排好的不可变 `Arc<SessionSnapshot>`（含 `by_key` 索引与在线/按 harness 计数），`apply_live()` / `tick()` 先做只读快检、无变化不拿写锁。`hot_sources()` 与 `rescan()` 先在短读锁里拷贝游标再把磁盘 `stat` 放到 `spawn_blocking`，`save_cache()` 与 `save_usage_cache()` 只持极短读锁复制 `Arc` 指针后无锁序列化落盘。
+- **历史响应**：列表对已排序的快照流式筛选，只有模糊打分需要候选集。历史页和定位窗口在阻塞线程一次编码，JSON 与 NDJSON 共用截断和大小估计。预估超过响应缓存单项上限（8 MiB）时，使用 [memmap2 的匿名映射](https://docs.rs/memmap2/latest/memmap2/struct.MmapMut.html#method.map_anon) 和 [bytes 的共享所有权](https://docs.rs/bytes/latest/bytes/struct.Bytes.html#method.from_owner)，不映射来源文件、不另建临时文件。最后一个消费者释放后解除映射。仅返回实际写入长度，映射不可用或转义后装不下则从头完整编码到可增长缓冲区。它降低的是读完后的驻留，不消除发送时同时持有事件和输出的开销。
 - **网关高并发路径**：热读路由（`/v1/sessions`、`/v1/usage`、`/v1/models`、`/v1/search`）采用按精确代数（`state_gen` / `usage_gen` / `pricing_gen` / `fts_gen`）隔离的有界 `ResponseCache`（相对时间参数跳过缓存）加取消安全的异步 `Singleflight` 合并同键突发；`/v1/health` 走无锁原子 `seq` + 已发布快照；重 CPU 阻塞任务（模糊检索、用量聚合、全文检索）受 `cpu_permits` 信号量限流并下沉 `spawn_blocking`，避免高并发未命中突发饿死 Tokio I/O 线程。
 - **用量与全文并发**：用量账本缓存每会话 `LedgerTotals` 与时间范围 `ts_range`，时区在查询前解析一次（`Tz::resolve`），消除跨核 `localtime_r` / `TZ` 环境变量锁争用；全文检索缓存行/块计数、`BlockCache` 改为共享读锁 + 原子 LRU 时钟、`ColdCache` 存 `Arc`、冷层并行验证受全局线程预算约束。
 - **堆**：分配器把释放的页留着复用，初始索引、用量构建、缓存保存这类突发之后进程会一直停在峰值。`util::trim_heap`（macOS `malloc_zone_pressure_relief`，glibc `malloc_trim`）在 `run()` 开始、之后有变化时最多每 5 分钟（随索引缓存保存）和每次写用量缓存后把空闲页还给系统；首次索引的读线程经容量等于线程数的通道把结果交给唯一的应用线程，无界队列会让整个数据集的解析结果同时留在堆里，峰值之后的碎片释放不掉。账本建完后 `Ledger::shrink` 把向量搬进恰好够长的新分配，去掉扩容留下的余量（`shrink_to_fit` 走 `realloc`，macOS 只在缩小超过一半时才真的还）。每个账本把各步的事件 id 首尾相接存进一个字符串，`Step` 只记区间（`Ledger::event_id` 取回）：几十万个小块分配会在构建的临时数据释放后把整页钉住。

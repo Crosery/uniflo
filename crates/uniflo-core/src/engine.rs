@@ -7,7 +7,7 @@
 
 use crate::adapter::{Adapter, Cursor, HistoryQuery, LiveSession, MetaPatch, ReadOutput, Record};
 use crate::archive::ArchiveStore;
-use crate::cache::{self, CacheFile, CachedSession, CachedSource};
+use crate::cache::{self, CachedSource, Snapshot, SnapshotSession, SnapshotSource};
 use crate::family;
 use crate::pricing::Pricing;
 use crate::status::{StatusTracker, Windows, effective};
@@ -1137,6 +1137,9 @@ impl Engine {
             }
             return Ok(events);
         }
+        if let Some(events) = adapter.read_oldest(&src, &id, limit)? {
+            return Ok(events);
+        }
         let mut groups: BTreeMap<Option<u64>, Vec<Event>> = BTreeMap::new();
         let mut indices: HashMap<String, (Option<u64>, usize)> = HashMap::new();
         let mut count = 0;
@@ -1560,18 +1563,19 @@ impl Engine {
     pub fn index(&self) -> IndexReport {
         let t0 = Instant::now();
         let now = now_ms();
-        let mut cached = self.opts.cache_path.as_deref().map(|p| cache::load(p, &self.tag)).unwrap_or_default();
-
-        let discovered: Vec<(usize, PathBuf)> = std::thread::scope(|s| {
+        // Decode the cache while the per-harness directory walks are in flight.
+        let (mut cached, discovered) = std::thread::scope(|s| {
             let hs: Vec<_> = self
                 .adapters
                 .iter()
                 .enumerate()
                 .map(|(i, a)| s.spawn(move || a.discover().into_iter().map(|p| (i, p)).collect::<Vec<_>>()))
                 .collect();
-            hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+            let cached = self.opts.cache_path.as_deref().map(|p| cache::load(p, &self.tag)).unwrap_or_default();
+            let discovered: Vec<_> =
+                hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).filter(|(_, p)| self.admit(p)).collect();
+            (cached, discovered)
         });
-        let discovered: Vec<(usize, PathBuf)> = discovered.into_iter().filter(|(_, p)| self.admit(p)).collect();
 
         let mut jobs: Vec<(usize, PathBuf, Option<Cursor>)> = Vec::new();
         let mut restored = 0;
@@ -1582,21 +1586,24 @@ impl Engine {
                 match cached.remove(path).filter(|c| c.harness == harness) {
                     Some(c) => {
                         let changed = self.adapters[*i].changed(path, &c.cursor);
-                        self.restore(&mut st, *i, c.clone());
                         if changed {
-                            jobs.push((*i, path.clone(), Some(c.cursor)));
+                            jobs.push((*i, path.clone(), Some(c.cursor.clone())));
                         } else {
                             restored += 1;
                         }
+                        self.restore(&mut st, *i, c);
                     }
                     None => jobs.push((*i, path.clone(), None)),
                 }
             }
         }
 
+        let files = discovered.len();
+        drop(discovered);
+        drop(cached);
         let errors = AtomicUsize::new(0);
         let next = AtomicUsize::new(0);
-        let threads = self.opts.threads.clamp(1, 64);
+        let threads = self.opts.threads.clamp(1, 64).min(jobs.len());
         // Bounded: the readers outpace the one thread applying their output, and an unbounded
         // queue would hold every parsed file at once (a peak the heap never gives back whole).
         let (rtx, rrx) = std::sync::mpsc::sync_channel::<(usize, PathBuf, ReadOutput)>(threads);
@@ -1647,7 +1654,7 @@ impl Engine {
         let snap = self.sessions_snapshot();
         let report = IndexReport {
             ms: t0.elapsed().as_millis() as u64,
-            files: discovered.len(),
+            files,
             read: jobs.len(),
             restored,
             sessions: snap.sorted.len(),
@@ -1703,44 +1710,32 @@ impl Engine {
     pub fn save_cache(&self) -> Result<()> {
         let Some(path) = &self.opts.cache_path else { return Ok(()) };
         let _save_guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
-        // Hold `state.read()` only long enough to copy lightweight Arc pointers, cursors, and
-        // the dirty generation; deep cloning and JSON serialization run completely lock-free afterwards.
-        let (target_gen, raw) = {
+        // The snapshot shares immutable sessions. No state locks during serialization or I/O.
+        let (target_gen, sources) = {
             let st = self.state.read().unwrap();
             let target_gen = self.dirty_gen.load(Ordering::Acquire);
-            let raw = st
+            let sources = st
                 .sources
                 .iter()
-                .map(|(p, s)| {
-                    let sessions: Vec<_> = s
+                .map(|(path, source)| SnapshotSource {
+                    harness: self.adapters[source.adapter].info().id,
+                    path: path.clone(),
+                    cursor: source.cursor.clone(),
+                    sessions: source
                         .keys
                         .iter()
-                        .filter_map(|k| st.sessions.get(k))
-                        .map(|e| (e.session.clone(), e.tracker.clone(), e.title_rank))
-                        .collect();
-                    (s.adapter, p.clone(), s.cursor.clone(), sessions)
+                        .filter_map(|key| st.sessions.get(key))
+                        .map(|e| SnapshotSession {
+                            session: e.session.clone(),
+                            tracker: e.tracker.clone(),
+                            title_rank: e.title_rank,
+                        })
+                        .collect(),
                 })
-                .collect::<Vec<_>>();
-            (target_gen, raw)
+                .collect();
+            (target_gen, sources)
         };
-        let sources = raw
-            .into_iter()
-            .map(|(adapter, path, cursor, sessions)| CachedSource {
-                harness: self.adapters[adapter].info().id.to_owned(),
-                path,
-                cursor,
-                sessions: sessions
-                    .into_iter()
-                    .map(|(session, tracker, title_rank)| CachedSession {
-                        session: Session { pid: None, ..(*session).clone() },
-                        tracker,
-                        title_rank,
-                    })
-                    .collect(),
-            })
-            .collect();
-        let file = CacheFile { tag: self.tag.clone(), sources };
-        cache::save(path, &file)?;
+        cache::save_json(path, &Snapshot { tag: &self.tag, sources })?;
         self.saved_gen.fetch_max(target_gen, Ordering::Release);
         Ok(())
     }

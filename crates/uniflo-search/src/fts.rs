@@ -1392,7 +1392,7 @@ impl Fts {
             Some(c) => c,
             None => store::open_reader(&self.inner.opts.path)?,
         };
-        Ok(Pooled { conn: Some(conn), pool: &self.inner.readers })
+        Ok(Pooled { conn: Some(conn), pool: &self.inner.readers, keep: READER_POOL_MAX })
     }
 
     fn blob_reader(&self) -> Result<Pooled<'_>> {
@@ -1405,7 +1405,7 @@ impl Fts {
                 c
             }
         };
-        Ok(Pooled { conn: Some(conn), pool: &self.inner.blob_readers })
+        Ok(Pooled { conn: Some(conn), pool: &self.inner.blob_readers, keep: BLOB_POOL_MAX })
     }
 
     /// Cold blocks decompressed and matched since start (tests: early termination).
@@ -1415,8 +1415,10 @@ impl Fts {
     }
 }
 
-/// Cap pooled SQLite connections so concurrency spikes do not retain unbounded page caches.
-const READER_POOL_MAX: usize = 16;
+// Bound idle readers, not active concurrency. Keep at most two large
+// (~32 MiB) page caches after a burst. Verification uses 1 MiB readers.
+const READER_POOL_MAX: usize = 2;
+const BLOB_POOL_MAX: usize = 8;
 
 fn read_tier_counts(c: &Connection) -> Option<(u64, u64, u64)> {
     let ct = store::counters(c).ok()?;
@@ -1440,6 +1442,7 @@ impl Drop for VerifySlots<'_> {
 struct Pooled<'a> {
     conn: Option<Connection>,
     pool: &'a Mutex<Vec<Connection>>,
+    keep: usize,
 }
 
 impl std::ops::Deref for Pooled<'_> {
@@ -1453,7 +1456,7 @@ impl Drop for Pooled<'_> {
     fn drop(&mut self) {
         if let Some(c) = self.conn.take() {
             let mut pool = self.pool.lock().unwrap();
-            if pool.len() < READER_POOL_MAX {
+            if pool.len() < self.keep {
                 pool.push(c);
             }
         }
@@ -1707,6 +1710,21 @@ enum Fail {
     Unit(anyhow::Error),
 }
 
+// The periodic wake remains for commands, shutdown and reconciliation.
+// Forward the first result (including lag) into the normal ordered drain;
+// recv is cancellation safe if the timeout and the first event coincide.
+async fn wait_for_change(rx: &mut broadcast::Receiver<Arc<Envelope>>) -> Option<Result<Arc<Envelope>, TryRecvError>> {
+    match tokio::time::timeout(IDLE, rx.recv()).await {
+        Ok(Ok(env)) => Some(Ok(env)),
+        Ok(Err(broadcast::error::RecvError::Lagged(n))) => Some(Err(TryRecvError::Lagged(n))),
+        Ok(Err(broadcast::error::RecvError::Closed)) => {
+            tokio::time::sleep(IDLE).await;
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 struct Writer {
     inner: Arc<Inner>,
     conn: Connection,
@@ -1755,6 +1773,10 @@ struct Writer {
 
 impl Writer {
     fn run(mut self) {
+        // This is a dedicated OS thread, including for synchronous SDK callers.
+        // Use a timer driver only: no worker pool, per-event task or extra queue.
+        let timer = tokio::runtime::Builder::new_current_thread().enable_time().build().ok();
+        let mut first = None;
         if self.lease.is_some() && self.inner.shared.lock().unwrap().migrating {
             self.migrate();
         }
@@ -1791,7 +1813,7 @@ impl Writer {
             if self.tx_since.get().is_none() {
                 self.check_foreign();
             }
-            let busy = self.follow() | self.commands();
+            let busy = self.follow(first.take()) | self.commands();
             if self.lagged.get() {
                 self.pass = None;
             }
@@ -1859,7 +1881,11 @@ impl Writer {
                     }
                     let did_idle_work = self.merge_step() || self.compact_step() || self.vacuum_step();
                     if !did_idle_work && !busy {
-                        self.nap(IDLE);
+                        if let Some(timer) = &timer {
+                            first = timer.block_on(wait_for_change(&mut self.rx));
+                        } else {
+                            self.nap(IDLE);
+                        }
                     }
                 }
             }
@@ -2560,14 +2586,14 @@ impl Writer {
     }
 
     /// Apply live envelopes from the engine. Returns whether there were any.
-    fn follow(&mut self) -> bool {
+    fn follow(&mut self, mut first: Option<Result<Arc<Envelope>, TryRecvError>>) -> bool {
         enum Op<'a> {
             Events(String, Vec<&'a Event>),
             Removed(String),
         }
         let mut batch: Vec<Arc<Envelope>> = Vec::new();
         loop {
-            match self.rx.try_recv() {
+            match first.take().unwrap_or_else(|| self.rx.try_recv()) {
                 Ok(env) => {
                     if matches!(&*env, Envelope::Event { .. } | Envelope::Removed { .. }) {
                         batch.push(env);
@@ -3047,4 +3073,40 @@ fn remove_everywhere(tx: &Connection, sid: i64) -> Result<u64> {
     }
     store::drop_session_row(tx, sid)?;
     Ok(hot + cold_rows as u64)
+}
+
+#[cfg(test)]
+mod writer_and_pool_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_wait_wakes_for_the_first_envelope_and_preserves_lag_and_order() {
+        let (tx, mut rx) = broadcast::channel(2);
+        assert!(wait_for_change(&mut rx).await.is_none());
+        let before = tokio::time::Instant::now();
+        let sender = tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            sender.send(Arc::new(Envelope::Removed { seq: 1, key: "a".into() })).unwrap();
+        });
+        assert_eq!(wait_for_change(&mut rx).await.unwrap().unwrap().seq(), 1);
+        assert!(before.elapsed() < IDLE);
+        for seq in 2..=4 {
+            tx.send(Arc::new(Envelope::Removed { seq, key: "a".into() })).unwrap();
+        }
+        assert!(matches!(wait_for_change(&mut rx).await, Some(Err(TryRecvError::Lagged(1)))));
+        assert_eq!(wait_for_change(&mut rx).await.unwrap().unwrap().seq(), 3);
+        assert_eq!(rx.try_recv().unwrap().seq(), 4);
+    }
+
+    #[test]
+    fn a_burst_releases_surplus_connections_without_blocking_active_readers() {
+        let pool = Mutex::new(Vec::new());
+        let active: Vec<_> = (0..12)
+            .map(|_| Pooled { conn: Some(Connection::open_in_memory().unwrap()), pool: &pool, keep: READER_POOL_MAX })
+            .collect();
+        assert!(pool.lock().unwrap().is_empty());
+        drop(active);
+        assert_eq!(pool.lock().unwrap().len(), 2);
+    }
 }

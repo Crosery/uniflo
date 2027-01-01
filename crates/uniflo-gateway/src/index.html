@@ -402,9 +402,9 @@ button.mchip { border: 0; background: none; padding: 0; font-family: inherit; cu
 .ov-axis span:last-child:not(:first-child) { transform: translateX(-100%); }
 .ov-axis.eq span { position: static; transform: none; font-family: inherit; }
 .ov-sel { position: absolute; top: 14px; bottom: 18px; background: var(--accent-bg); box-shadow: inset 1px 0 0 var(--accent-border), inset -1px 0 0 var(--accent-border); border-radius: 3px; pointer-events: none; }
-.tt-wrap { flex: 1; min-height: 0; overflow: auto; }
+.tt-wrap { --head: 30px; flex: 1; min-height: 0; overflow: auto; scroll-padding-top: var(--head); }
 .tt { width: 100%; border-collapse: separate; border-spacing: 0; font-size: var(--fs-xs); font-variant-numeric: tabular-nums; table-layout: fixed; }
-.tt th { position: sticky; top: 0; z-index: 2; height: 30px; padding: 0 8px; text-align: right; font-weight: 500; font-size: var(--fs-2xs); color: var(--text-3); background: color-mix(in srgb, var(--bg) 92%, transparent); backdrop-filter: blur(8px); border-bottom: 1px solid var(--border-2); white-space: nowrap; }
+.tt th { position: sticky; top: 0; z-index: 2; height: var(--head); padding: 0 8px; text-align: right; font-weight: 500; font-size: var(--fs-2xs); color: var(--text-3); background: color-mix(in srgb, var(--bg) 92%, transparent); backdrop-filter: blur(8px); border-bottom: 1px solid var(--border-2); white-space: nowrap; }
 .tt th.l, .tt td.l { text-align: left; }
 .tt th:first-child, .tt td:first-child { padding-left: 24px; }
 .tt td { height: 32px; padding: 0 8px; text-align: right; border-bottom: 1px solid var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-2); }
@@ -1238,7 +1238,7 @@ body.redact .txt, body.redact pre, body.redact .md, body.redact .snip, body.reda
 @media (max-width: 1180px) {
   .app { grid-template-columns: 300px minmax(0, 1fr); }
   .traj, .traj.nosel { position: relative; grid-template-columns: minmax(0, 1fr); }
-  .ti { position: absolute; top: 0; right: 0; bottom: 0; width: 320px; z-index: 6; box-shadow: var(--shadow-pop); }
+  .traj .ti { position: absolute; top: 0; right: 0; bottom: 0; width: 320px; z-index: 6; box-shadow: var(--shadow-pop); }
   .kpi-board { grid-template-columns: minmax(0, 1fr); }
   .ranks { grid-template-columns: minmax(0, 1fr); gap: 18px; }
 }
@@ -1268,8 +1268,10 @@ body.redact .txt, body.redact pre, body.redact .md, body.redact .snip, body.reda
   .vtabs { margin-top: 6px; gap: 0; }
   .vtab { padding: 0 9px; }
   .vtab .n { display: none; }
-  .traj, .traj.nosel { grid-template-columns: minmax(0, 1fr); }
-  .ti { position: fixed; left: 0; right: 0; bottom: 70px; height: min(62vh, 520px); z-index: 20; border: 1px solid var(--border-2); border-radius: 14px 14px 0 0; box-shadow: var(--shadow-pop); }
+  .traj:not(.nosel) { grid-template-rows: repeat(2, minmax(0, 1fr)); }
+  .traj:not(.nosel) .traj-main { overflow: auto; }
+  .traj:not(.nosel) .tt-wrap { min-height: 110px; }
+  .traj .ti { position: static; width: auto; z-index: 20; border: 1px solid var(--border-2); border-radius: 14px 14px 0 0; box-shadow: var(--shadow-pop); }
   .ttools { padding: 8px 10px; }
   .tsearch { width: auto; flex: 1; }
   .ov { padding: 6px 10px 4px 10px; }
@@ -3348,7 +3350,7 @@ let trajEqual = localStorage.getItem("uniflo.trajEqual") === "1";
 function resetTraj(key) {
   clearTimeout(TR.timer);
   Object.assign(TR, { key, seq: TR.seq + 1, data: null, busy: false, stale: false, err: "", timer: null, sig: "", ms: 0,
-    open: new Set(), shut: new Set(), kidOpen: new Set(), kids: new Map(), sel: "", pendingSel: "", q: "", desc: null, descBusy: false, rows: [], index: new Map() });
+    open: new Set(), shut: new Set(), kidOpen: new Set(), kids: new Map(), sel: "", pendingSel: "", q: "", desc: null, descBusy: false, rows: [], index: new Map(), overview: null });
 }
 async function loadTraj(key) {
   if (TR.key !== key) resetTraj(key);
@@ -3444,8 +3446,8 @@ const nodeText = (n) => n.kind === "turn" ? n.t.prompt : n.kind === "step" ? n.s
 // Visible rows in order (j/k walk these); `index` knows every node, shown or folded.
 function trajRows(tree) {
   const rows = [], index = new Map(), q = TR.q.trim().toLowerCase();
-  const all = (n) => { index.set(n.id, n); n.kids.forEach(all); };
-  tree.forEach(all);
+  const all = (n, parent) => { n.parent = parent; index.set(n.id, n); n.kids.forEach((k) => all(k, n)); };
+  tree.forEach((n) => all(n, null));
   if (q) {
     const keep = (n) => { n.hit = (nodeText(n) || "").toLowerCase().includes(q); n.under = n.kids.map(keep).some(Boolean); return n.hit || n.under; };
     tree.forEach(keep);
@@ -3453,6 +3455,7 @@ function trajRows(tree) {
   const walk = (n) => {
     if (q && !n.hit && !n.under) return;
     n.open = q ? n.under : n.kind === "turn" ? TR.open.has(n.turn) : n.kind === "step" ? !TR.shut.has(n.id) : n.kind === "agent" && TR.kidOpen.has(n.child.key);
+    n.pos = rows.length;
     rows.push(n);
     if (n.open) n.kids.forEach(walk);
   };
@@ -3554,37 +3557,47 @@ function overviewHtml(tree) {
     n.kids.forEach(add);
   };
   tree.forEach(add);
+  TR.overview = null;
   if (!recs.length) return "";
   recs.sort((x, y) => x.a - y.a);
   const t0 = Math.min(...d.turns.map((t) => t.started_at), ...recs.map((r) => r.a));
   const t1 = Math.max(...d.turns.map((t) => t.ended_at), ...recs.map((r) => r.b), t0 + 1000);
   const N = recs.length, W = t1 - t0;
-  const slot = new Map(recs.map((r, i) => [r, i]));
-  const pos = (r) => trajEqual ? [slot.get(r) / N * 100, 0.82 / N * 100] : [(r.a - t0) / W * 100, Math.max(0.12, (r.b - r.a) / W * 100)];
-  const lanes = { m: "", t: "", a: "" };
-  for (const r of recs) {
-    const [x, w] = pos(r);
+  const lanes = { m: "", t: "", a: "" }, slots = new Map();
+  for (const [i, r] of recs.entries()) {
+    const x = trajEqual ? i / N * 100 : (r.a - t0) / W * 100;
+    const w = trajEqual ? 0.82 / N * 100 : Math.max(0.12, (r.b - r.a) / W * 100);
+    if (trajEqual) {
+      if (!slots.has(r.turn)) slots.set(r.turn, { x });
+      slots.get(r.turn).end = (i + 1) / N * 100;
+    }
     lanes[r.lane] += `<i class="b${r.err ? " err" : ""}${r.live ? " live" : ""}${r.id === TR.sel ? " on" : ""}" data-sel="${esc(r.id)}" style="left:${x.toFixed(3)}%;width:${Math.min(w, 100 - x).toFixed(3)}%"></i>`;
   }
-  // turn edges: real start time, or the slot of the turn's first record
-  const turnAt = (t) => trajEqual ? (recs.findIndex((r) => r.turn === t.turn) / N * 100) : (t.started_at - t0) / W * 100;
-  const turnEnd = (t) => trajEqual ? ((recs.findLastIndex((r) => r.turn === t.turn) + 1) / N * 100) : (t.ended_at - t0) / W * 100;
-  const selTurn = TR.index.get(TR.sel)?.turn;
-  let marks = "", labels = "", lastL = -100;
-  for (const t of d.turns) {
-    const x = turnAt(t);
-    if (x < 0) continue;
-    marks += `<span class="ov-turn" style="left:${x.toFixed(3)}%"></span>`;
-    if (x - lastL >= 7 || t.turn === selTurn) { labels += `<span class="${t.turn === selTurn ? "on" : ""}" style="left:${x.toFixed(3)}%">第 ${t.turn} 轮</span>`; lastL = x; }
-  }
-  const st = d.turns.find((t) => t.turn === selTurn);
-  const sel = st ? (() => { const a = Math.max(0, turnAt(st)), b = Math.min(100, turnEnd(st)); return `<div class="ov-sel" style="left:${a.toFixed(3)}%;width:${Math.max(0.3, b - a).toFixed(3)}%"></div>`; })() : "";
+  const turns = d.turns.map((t) => ({ turn: t.turn, ...(trajEqual ? slots.get(t.turn) || { x: -1, end: 0 }
+    : { x: (t.started_at - t0) / W * 100, end: (t.ended_at - t0) / W * 100 }) }));
+  // Real-time running calls extend to "now": only those need a fresh axis on selection.
+  TR.overview = { turns, live: !trajEqual && recs.some((r) => r.lane === "t" && r.live) ? tree : null };
+  const marks = turns.map(({ x }) => x < 0 ? "" : `<span class="ov-turn" style="left:${x.toFixed(3)}%"></span>`).join("");
   const fmt = (t) => (W < 180_000 ? clock(t) : clock(t).slice(0, 5));
   const axis = trajEqual ? `<span class="eq">等宽：每条记录占一格，共 ${N} 条</span>`
     : Array.from({ length: 6 }, (_, i) => `<span style="left:${(i / 5 * 100).toFixed(2)}%">${fmt(t0 + W * i / 5)}</span>`).join("");
-  return `<div class="ov" aria-label="时间概览"><div class="ov-grid"><div class="ov-turns">${labels}</div>${marks}${sel}
+  return `<div class="ov" aria-label="时间概览"><div class="ov-grid">${marks}<div class="ov-bands">${overviewBands()}</div>
     <div class="ov-lane m"><span class="lbl">模型</span>${lanes.m}</div><div class="ov-lane t"><span class="lbl">工具</span>${lanes.t}</div><div class="ov-lane a"><span class="lbl">子代理</span>${lanes.a}</div>
     <div class="ov-axis${trajEqual ? " eq" : ""}">${axis}</div></div></div>`;
+}
+function overviewBands() {
+  const selTurn = TR.index.get(TR.sel)?.turn;
+  let labels = "", sel = "", lastL = -100;
+  for (const { turn, x, end } of TR.overview.turns) {
+    if (turn === selTurn) {
+      const a = Math.max(0, x), b = Math.min(100, end);
+      sel = `<div class="ov-sel" style="left:${a.toFixed(3)}%;width:${Math.max(0.3, b - a).toFixed(3)}%"></div>`;
+    }
+    if (x < 0 || (x - lastL < 7 && turn !== selTurn)) continue;
+    labels += `<span class="${turn === selTurn ? "on" : ""}" style="left:${x.toFixed(3)}%">第 ${turn} 轮</span>`;
+    lastL = x;
+  }
+  return `<div class="ov-turns">${labels}</div>${sel}`;
 }
 function renderTraj() {
   const box = $("#p-traj");
@@ -3594,7 +3607,7 @@ function renderTraj() {
     box.innerHTML = `<div class="vempty">${TR.err ? `<h3>加载链路失败</h3><p>${esc(TR.err)}</p>` : '<p class="status-line">加载链路…</p>'}</div>`;
     return;
   }
-  const d = TR.data, tree = trajTree();
+  const tree = trajTree();
   const { rows, index } = trajRows(tree);
   TR.rows = rows;
   TR.index = index;
@@ -3616,27 +3629,42 @@ function renderTraj() {
       <tbody>${rows.map((n) => trajRowHtml(n, cols)).join("")}</tbody></table>`
       : `<p class="status-line" style="padding:16px 24px">${TR.q ? "没有匹配的记录。" : "这个会话还没有记录。"}</p>`}</div>
   </div><aside class="ti" id="ti" aria-label="记录详情"></aside>`;
+  // References live only as long as this render's node index (including after filtering/folding).
+  for (const row of box.querySelectorAll("#tt tr[data-sel]")) index.get(row.dataset.sel).row = row;
+  if (!TR.overview?.live) for (const bar of box.querySelectorAll(".ov .b")) index.get(bar.dataset.sel).bar = bar;
   const w2 = $("#tt-wrap");
   if (top != null) { w2.scrollTop = top; w2.scrollLeft = left; }
   if (focus) { const i = $("#t-q"); i.focus(); i.setSelectionRange(caret, caret); }
   if (TR.sel) renderTi();
 }
 function trajSelect(id, reveal = false) {
+  const prev = TR.index.get(TR.sel), n = TR.index.get(id);
   TR.sel = id;
-  const n = TR.index.get(id);
   if (n && reveal) {
     TR.open.add(n.turn);
-    for (let k = n; k; k = parentOf(k)) if (k.kind === "step") TR.shut.delete(k.id); else if (k.kind === "agent" && k.id !== id) TR.kidOpen.add(k.child.key);
+    for (let k = n; k; k = k.parent) if (k.kind === "step") TR.shut.delete(k.id); else if (k.kind === "agent" && k.id !== id) TR.kidOpen.add(k.child.key);
   }
-  renderTraj();
-  if (id) requestAnimationFrame(() => $(`#tt tr[data-sel="${CSS.escape(id)}"]`)?.scrollIntoView({ block: reveal ? "center" : "nearest" }));
-}
-function parentOf(n) {
-  for (const p of TR.index.values()) if (p.kids.includes(n)) return p;
-  return null;
+  // Opening the detail pane can drop columns; a jump can reveal a folded branch.
+  const resize = !!prev !== !!n && $("#tt")?.tHead.rows[0].cells.length !== trajCols().length + 1;
+  if (resize || (id && !n?.row) || (reveal && n?.kind === "step" && !n.open)) renderTraj();
+  else {
+    $("#p-traj").classList.toggle("nosel", !id);
+    prev?.row?.classList.remove("sel");
+    n?.row?.classList.add("sel");
+    if (TR.overview?.live) $("#p-traj .ov").outerHTML = overviewHtml(TR.overview.live);
+    else if (TR.overview) {
+      prev?.bar?.classList.remove("on");
+      n?.bar?.classList.add("on");
+      if (prev?.turn !== n?.turn) $("#p-traj .ov-bands").innerHTML = overviewBands();
+    }
+    if (id) renderTi(); else $("#ti").replaceChildren();
+  }
+  if (id) requestAnimationFrame(() => {
+    if (TR.sel === id) TR.index.get(id)?.row?.scrollIntoView({ block: reveal ? "center" : "nearest" });
+  });
 }
 function trajMove(d) {
-  const i = TR.rows.findIndex((n) => n.id === TR.sel);
+  const i = TR.index.get(TR.sel)?.pos ?? -1;
   const next = TR.rows[Math.max(0, Math.min(TR.rows.length - 1, (i < 0 ? 0 : i + d)))];
   if (next) trajSelect(next.id);
 }
@@ -3658,7 +3686,6 @@ const SWC = { input: "var(--c1)", cache_read: "var(--c3)", cache_write: "var(--c
 const PARTS = [["input", "输入"], ["cache_read", "缓存读取"], ["cache_write", "缓存写入"], ["output", "输出"]];
 const sw = (k) => `<span class="sw" style="background:${SWC[k]}"></span>`;
 const locateBtn = (key, ev) => (ev ? `<button class="btn sm" data-act="traj-locate" data-key="${esc(key)}" data-ev="${esc(ev)}">${icon("chat")}在对话中定位</button>` : "");
-const stepsOf = (owner) => (owner === TR.key ? TR.data : TR.kids.get(owner))?.turns?.flatMap((t) => t.steps) || [];
 // What the step cost: tokens × unit price per category, then the context it used and its timeline.
 function stepUsage(n) {
   const s = n.step, p = s.cost_parts && s.price ? s.price : null, src = SOURCE[s.cost_source] || s.cost_source || "未定价";
@@ -3676,7 +3703,7 @@ function stepUsage(n) {
   return h;
 }
 function stepTiming(n) {
-  const s = n.step, all = stepsOf(n.owner), next = all.find((x) => x.index === s.index + 1);
+  const s = n.step, next = TR.index.get(`s:${n.owner}#${s.index + 1}`)?.step;
   const tools = s.items.filter((x) => x.kind === "tool");
   const gen = s.started_at != null ? s.ts - s.started_at : null;
   const end = next?.started_at ?? TR.data?.turns.find((t) => t.steps.includes(s))?.ended_at;

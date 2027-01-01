@@ -167,6 +167,29 @@ fn response_item(p: &Value, t: i64, cx: &mut Cx<'_, State>) {
                 }
             }
         }
+        // Tool catalogs and effort changes configure subsequent requests. Neither
+        // is a tool invocation, a model change, a message or a usage increment.
+        "additional_tools" if p.get("tools").is_some_and(Value::is_array) => return,
+        "configuration_update" if p.pointer("/reasoning/effort").is_some_and(Value::is_string) => return,
+        "magpie_reasoning" => {
+            // Only display typed, public summaries. Never serialize a provider
+            // extension object or fall back to its opaque content.
+            let Some(summary) = p.get("summary").filter(|v| {
+                v.as_array().is_some_and(|blocks| {
+                    blocks
+                        .iter()
+                        .all(|block| str_of(block, "type") == Some("summary_text") && str_of(block, "text").is_some())
+                })
+            }) else {
+                cx.unknown("response_item=magpie_reasoning");
+                return;
+            };
+            let text = text_of(summary);
+            if text.is_empty() {
+                return;
+            }
+            Body::Reasoning { text }
+        }
         "reasoning" => {
             let mut text = p.get("summary").map(text_of).unwrap_or_default();
             if text.is_empty() {
@@ -483,6 +506,44 @@ mod tests {
         assert!(matches!(&usage[0].body, Body::Usage(u)
             if (u.input, u.cache_read, u.output, u.reasoning) == (60, 40, 10, 4) && u.model.as_deref() == Some("gpt-y")));
         assert!(r.unknown.is_empty(), "{:?}", r.unknown);
+    }
+
+    #[test]
+    fn coverage_tool_declarations_are_not_calls_and_visible_summaries_survive() {
+        let fx = Fixture::new();
+        let a = adapter(&fx);
+        let mut s = l("session_meta", json!({"id":ID,"cwd":"/r"}));
+        for item in [
+            json!({"type":"additional_tools","id":"tool-set","role":"developer",
+                   "tools":[{"type":"namespace","name":"demo","description":"test","tools":[]}]}),
+            json!({"type":"configuration_update","reasoning":{"effort":"high"}}),
+            json!({"type":"magpie_reasoning","id":"summary","content":null,
+                   "summary":[{"type":"summary_text","text":"one"},{"type":"summary_text","text":"two"}]}),
+            json!({"type":"magpie_reasoning","content":"opaque","summary":[]}),
+            json!({"type":"magpie_reasoning","summary":{"opaque":"private"}}),
+            json!({"type":"magpie_reasoning","summary":[{"type":"future","content":{"key":"private"}}]}),
+            json!({"type":"additional_tools","tools":"not a list"}),
+            json!({"type":"configuration_update","unrecognised":true}),
+            json!({"type":"configuration_update_v2"}),
+        ] {
+            s += &l("response_item", item);
+        }
+        let p = fx.write(&format!("rollout-2026-10-02T18-11-56-{ID}.jsonl"), &s);
+        let r = fx.index(&a, &p);
+        assert_eq!(
+            r.unknown,
+            [
+                "response_item=magpie_reasoning",
+                "response_item=magpie_reasoning",
+                "response_item=additional_tools",
+                "response_item=configuration_update",
+                "response_item=configuration_update_v2",
+            ]
+        );
+        assert_eq!(r.events.len(), 1);
+        assert_eq!(r.events[0].id, "summary");
+        assert!(matches!(&r.events[0].body, Body::Reasoning { text } if text == "one\ntwo"));
+        assert!(r.meta.model.is_none());
     }
 
     #[test]
