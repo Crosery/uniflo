@@ -1011,13 +1011,19 @@ fn antigravity_setup_and_resume_cwd_handling() {
 fn real_claude_and_codex_setup_in_an_isolated_home() {
     let _lock = lock();
     let h = Home { dir: tempfile::tempdir().unwrap() };
-    let claude_json = json!({"hasCompletedOnboarding": true, "mcpServers": {"other": {"type": "stdio", "command": "/usr/bin/true", "args": []}}});
+    // Real clients must only see the disposable fixture project and HOME.
+    // Recent Claude versions will not start MCP processes in an untrusted folder.
+    std::fs::create_dir(h.proj()).unwrap();
+    let project = h.proj().canonicalize().unwrap();
+    let claude_json = json!({"hasCompletedOnboarding": true,
+        "projects":{(project.to_str().unwrap()):{"hasTrustDialogAccepted":true}}, "mcpServers": {"other": {"type": "stdio", "command": "/usr/bin/true", "args": []}}});
     h.write(".claude.json", serde_json::to_string_pretty(&claude_json).unwrap());
     let toml = "model = \"gpt-5\"\n\n[mcp_servers.other]\ncommand = \"/usr/bin/true\"\nargs = []\n";
     h.write(".codex/config.toml", toml);
     let real = |args: &[&str]| -> Output {
         let mut c = Command::new(args[0]);
-        c.args(&args[1..])
+        c.current_dir(&project)
+            .args(&args[1..])
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", h.root())
@@ -1025,10 +1031,22 @@ fn real_claude_and_codex_setup_in_an_isolated_home() {
             .stdin(Stdio::null());
         c.output().unwrap()
     };
+    let run_setup = |args: &[&str]| {
+        h.cmd()
+            .current_dir(&project)
+            .env("UNIFLO_LANG", "zh")
+            .env("UNIFLO_CONFIG_DIR", h.root().join("setup-state"))
+            .env_remove("CODEX_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
     let setup = |extra: &[&str]| {
         let mut a = vec!["setup", "--mcp", "--agents", "claude,codex", "--yes"];
         a.extend_from_slice(extra);
-        let out = h.run(&a);
+        let out = run_setup(&a);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
     };
@@ -1057,14 +1075,19 @@ fn real_claude_and_codex_setup_in_an_isolated_home() {
     };
     let n = backups(&h);
     let out = setup(&[]);
-    assert!(out.contains("未变化"), "{out}");
+    assert!(out.contains("MCP 已就绪"), "{out}");
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(h.root().join("setup-state/setup.json")).unwrap()).unwrap();
+    for client in ["claude", "codex"] {
+        assert_eq!(state["harnesses"][client]["result"], "unchanged", "{client}: {out}");
+    }
     assert_eq!(backups(&h), n, "no new backups");
     let cj: Value = serde_json::from_str(&std::fs::read_to_string(h.root().join(".claude.json")).unwrap()).unwrap();
     assert_eq!(cj["mcpServers"].as_object().unwrap().keys().collect::<Vec<_>>(), ["other", "uniflo"]);
     let ct = std::fs::read_to_string(h.root().join(".codex/config.toml")).unwrap();
     assert_eq!(ct.matches("[mcp_servers.uniflo]").count(), 1);
 
-    let out = h.run(&["setup", "--uninstall", "--yes"]);
+    let out = run_setup(&["setup", "--uninstall", "--yes"]);
     println!("{}", String::from_utf8_lossy(&out.stdout));
     assert!(out.status.success());
     let cj: Value = serde_json::from_str(&std::fs::read_to_string(h.root().join(".claude.json")).unwrap()).unwrap();
