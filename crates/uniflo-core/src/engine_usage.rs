@@ -389,10 +389,16 @@ impl Engine {
                     touched.insert(key);
                 }
             }
+            let check_cwd = a.cwd_reconciler(&out.cursor).is_some();
             u.set_cursor(path, out.cursor);
-            u.dirty |= !touched.is_empty();
+            u.dirty |= check_cwd || !touched.is_empty();
             if !touched.is_empty() {
                 self.note_usage_change(&u);
+            }
+            // A restored ledger can catch the index without billable events. Recheck
+            // metadata without bumping the usage generation for a cwd-only append.
+            if check_cwd && let Some(source) = u.source(path) {
+                touched.extend(source.ledgers.keys().cloned());
             }
         }
         let keys: Vec<String> = touched.into_iter().collect();
@@ -450,16 +456,24 @@ impl Engine {
     /// before a full `read_all`, also reconciles `Session.model` from the authoritative
     /// full-transcript ledger (healing mid-file switches or models missed by head+tail summary scans
     /// without clobbering a newer live model update, and unaffected by concurrent `family` / `live`
-    /// `rev` bumps).
+    /// `rev` bumps). A restored or caught-up full cursor can also repair a missed cwd.
     fn refresh_sessions_inner(&self, keys: &[String], model_revs: Option<&HashMap<String, u64>>, publish: bool) {
         if keys.is_empty() {
             return;
         }
         let p = self.pricing.current();
+        let mut cwd_candidates = HashMap::new();
         let sums: Vec<(&String, _, Option<String>)> = {
             let u = self.usage.read().unwrap();
             keys.iter()
                 .map(|k| {
+                    if let Some((path, source)) = u.sole_source(k)
+                        && source.phase == Phase::Ready
+                        && let Some(cursor) = &source.cursor
+                        && let Some(merge) = self.adapters[source.adapter].cwd_reconciler(cursor)
+                    {
+                        cwd_candidates.insert(k, (path.clone(), source.clone(), merge));
+                    }
                     let view = u.view(k);
                     let sum = view.as_ref().and_then(|l| l.summary(&p)).map(Box::new);
                     let model = view
@@ -476,9 +490,31 @@ impl Engine {
         {
             let mut st = self.state.write().unwrap();
             let mut moved: Vec<String> = Vec::new();
+            let mut cwd_changed = HashSet::new();
+            let super::State { sessions, sources } = &mut *st;
             for (k, sum, model) in sums {
-                if let Some(e) = st.sessions.get_mut(k) {
+                if let Some(e) = sessions.get_mut(k) {
                     let mut changed = false;
+                    // A full read can race a follow, rewrite, or cleanup. Repair only an
+                    // identical source snapshot; never replace the rest of its cursor.
+                    if let Some((path, ledger, merge)) = cwd_candidates.remove(k)
+                        && e.src == path
+                        && e.archive.is_none()
+                        && let Some(src) = sources.get_mut(&path)
+                        && src.adapter == ledger.adapter
+                        && src.keys.len() == 1
+                        && let Some(full) = &ledger.cursor
+                        && (src.cursor.offset, src.cursor.size, src.cursor.mtime_ms)
+                            == (full.offset, full.size, full.mtime_ms)
+                        && let Some(cwd) = merge(&e.session.id, &mut src.cursor, full)
+                    {
+                        any_changed = true; // persist the cursor even when the cwd did not move
+                        if e.session.cwd.as_deref() != Some(&cwd) {
+                            Arc::make_mut(&mut e.session).cwd = Some(cwd);
+                            cwd_changed.insert(k.as_str());
+                            changed = true;
+                        }
+                    }
                     if e.session.usage != sum {
                         Arc::make_mut(&mut e.session).usage = sum;
                         changed = true;
@@ -506,9 +542,14 @@ impl Engine {
                 self.sync_index_for_keys(&st, &moved);
                 self.bump_state();
             }
-            if publish {
+            // Clients may already be watching while the first (otherwise quiet) build runs.
+            if publish || !cwd_changed.is_empty() {
                 out.extend(
-                    moved.iter().filter_map(|k| st.sessions.get(k)).map(|e| Pending::Session((*e.session).clone())),
+                    moved
+                        .iter()
+                        .filter(|k| publish || cwd_changed.contains(k.as_str()))
+                        .filter_map(|k| st.sessions.get(k))
+                        .map(|e| Pending::Session((*e.session).clone())),
                 );
             }
         }

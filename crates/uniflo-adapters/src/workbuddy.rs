@@ -28,6 +28,14 @@ impl WorkBuddy {
     pub fn new(info: HarnessInfo, base: &Path) -> Self {
         WorkBuddy { info, roots: vec![base.join("projects")], live_dir: base.join("sessions") }
     }
+
+    /// Keep reading workflow journals for unknown records, but don't let a
+    /// parent link or cwd create a phantom sub-session called "journal".
+    fn workflow_journal(&self, p: &Path) -> bool {
+        self.info.id == "codebuddy"
+            && p.file_name().is_some_and(|f| f == "journal.jsonl")
+            && p.parent().and_then(Path::parent).is_some_and(|dir| dir.ends_with("subagents/workflows"))
+    }
 }
 
 pub fn adapters() -> Vec<Arc<dyn Adapter>> {
@@ -63,11 +71,17 @@ impl LineDecoder for WorkBuddy {
 
     /// <id>.jsonl, its <id>/ directory and <id>.* sidecars (meta, file rollback).
     fn cleanup_targets(&self, src: &Path) -> Option<Vec<PathBuf>> {
+        if self.workflow_journal(src) {
+            return None;
+        }
         uniflo_core::cleanup::targets::with_siblings(src, src.file_stem()?.to_str()?)
     }
 
     fn identify(&self, p: &Path) -> Option<SourceId> {
         let id = p.file_stem()?.to_str()?.to_owned();
+        if self.workflow_journal(p) {
+            return Some(SourceId { id, parent: None });
+        }
         let comps: Vec<&str> = p.iter().filter_map(|c| c.to_str()).collect();
         let parent =
             comps.iter().rposition(|c| *c == "subagents").and_then(|i| i.checked_sub(1)).map(|i| comps[i].to_owned());
@@ -76,6 +90,15 @@ impl LineDecoder for WorkBuddy {
 
     fn decode(&self, v: &Value, cx: &mut Cx<'_, ()>) {
         let ty = str_of(v, "type").unwrap_or("");
+        if self.info.id == "codebuddy" && workflow_metadata(ty, v) {
+            return;
+        }
+        // Only the workflow protocol belongs in this sidecar. A future
+        // message-shaped entry cannot be attributed to a session named "journal".
+        if self.workflow_journal(cx.src) {
+            cx.unknown(format!("type={ty}"));
+            return;
+        }
         let t = v.get("timestamp").and_then(ts).unwrap_or(0);
         if let Some(cwd) = string_of(v, "cwd") {
             cx.meta().cwd = Some(cwd);
@@ -143,6 +166,17 @@ impl LineDecoder for WorkBuddy {
                     cx.meta().title = Some((rank, title));
                 }
             }
+            // Context occupancy by category, not another billable model call.
+            "context-usage"
+                if v.get("contextTokens").is_some_and(Value::is_u64)
+                    && v.pointer("/usageByCategory/conversation").is_some_and(Value::is_u64) => {}
+            "ptc-execution" if self.info.id == "codebuddy" => {
+                if let Some(body) = ptc_event(v) {
+                    cx.emit(id, t, body);
+                } else {
+                    cx.unknown("type=ptc-execution");
+                }
+            }
             _ if IGNORED.contains(&ty) => {}
             _ => cx.unknown(format!("type={ty}")),
         }
@@ -170,6 +204,109 @@ impl LineDecoder for WorkBuddy {
     fn live_roots(&self) -> Vec<PathBuf> {
         vec![self.live_dir.clone()]
     }
+}
+
+/// A separate workflow journal, not a transcript. Agent results summarize their
+/// own sessions, and the run output repeats them (including failures).
+fn workflow_metadata(ty: &str, v: &Value) -> bool {
+    let has = |k| str_of(v, k).is_some_and(|s| !s.is_empty());
+    let number = |k: &str| v.get(k).is_some_and(Value::is_u64);
+    if !has("runId") {
+        return false;
+    }
+    match ty {
+        "run_started" => number("startedAt") && has("name") && has("contentHash"),
+        "agent_started" => number("startedAt") && has("key") && has("label") && has("phase"),
+        "agent_finished" => {
+            number("endedAt") && has("key") && (has("error") || (has("sessionId") && has("result") && number("tokens")))
+        }
+        "run_finished" if number("endedAt") => match str_of(v, "status") {
+            Some("completed") => v.get("output").is_some_and(Value::is_object),
+            Some("failed") => has("error"),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// CodeBuddy records the outer REPL as a regular function_call. Its nested
+/// tools have their own IDs and may precede the container or span history pages.
+fn ptc_event(v: &Value) -> Option<Body> {
+    let event = str_of(v, "event")?;
+    let data = v.get("data")?;
+    if event == "recording/gap" {
+        let count = data.get("omittedCount")?.as_u64()?;
+        let reason = str_of(data, "reason")?;
+        return Some(Body::System {
+            subtype: event.to_owned(),
+            text: format!("{count} PTC records omitted: {reason}"),
+        });
+    }
+    let inner = str_of(data, "callId")?;
+    let name = string_of(data, "name")?;
+    let container = v.pointer("/replOrigin/containerToolCallId")?.as_str()?;
+    if inner.is_empty() || container.is_empty() || container == inner {
+        return None;
+    }
+    // The inner ID is scoped to a container. Length-prefix the container so IDs with
+    // separators still form distinct pairs without any cross-page state.
+    let call_id = format!("ptc:{}:{container}:{inner}", container.len());
+    match event {
+        "tool/call" => {
+            let input = data.get("input")?.as_object()?;
+            Some(Body::ToolCall { call_id, name, input: Value::Object(input.clone()) })
+        }
+        "tool/result" => {
+            let is_error = match str_of(data, "status")? {
+                "succeeded" => false,
+                "failed" => true,
+                _ => return None,
+            };
+            // External results contain only a storage key. Never follow or expose it.
+            let mut output = match data.pointer("/output/value/content") {
+                Some(content) => ptc_content(content)?,
+                None if data.pointer("/output/ref/key").is_some_and(Value::is_string) => "[external output]".into(),
+                _ => return None,
+            };
+            if is_error
+                && let Some(error) = data.pointer("/error/message").and_then(Value::as_str)
+                && !output.contains(error)
+            {
+                if !output.is_empty() {
+                    output.push('\n');
+                }
+                output.push_str(error);
+            }
+            Some(Body::ToolResult { call_id, name: Some(name), output, is_error })
+        }
+        _ => None,
+    }
+}
+
+/// Avoid the generic JSON fallback: a nested content object may contain a
+/// storage reference rather than output intended for display.
+fn ptc_content(content: &Value) -> Option<String> {
+    let Some(parts) = content.as_array() else { return content.as_str().map(str::to_owned) };
+    let mut out = String::new();
+    for part in parts {
+        let piece = match part {
+            Value::String(s) => s.as_str(),
+            _ => match str_of(part, "type") {
+                Some("text" | "output_text") => str_of(part, "text")?,
+                Some("image" | "image_url" | "image_blob_ref") => "[image]",
+                Some("audio") => "[audio]",
+                Some("video") => "[video]",
+                _ => return None,
+            },
+        };
+        if !piece.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(piece);
+        }
+    }
+    Some(out)
 }
 
 /// Harness-injected user-role text that carries no human query.
@@ -386,6 +523,28 @@ mod tests {
         assert_eq!(r.meta.title.as_deref(), Some("A title"));
         assert_eq!(r.meta.cwd.as_deref(), Some("/w"));
         assert_eq!(r.meta.model.as_deref(), Some("m-1"));
+    }
+
+    #[test]
+    fn context_usage_snapshot_is_not_another_model_call() {
+        let fx = Fixture::new();
+        let mut s = rec(
+            "a",
+            json!({"type":"message","role":"assistant","status":"completed","content":"done",
+            "providerData":{"usage":{"inputTokens":8,"outputTokens":2}}}),
+        );
+        s += &rec(
+            "c",
+            json!({"type":"context-usage","parentId":"a","contextTokens":10,
+            "usageByCategory":{"conversation":8,"tools":2,"version":1}}),
+        );
+        s += &rec("x", json!({"type":"context-usage","contextTokens":10,"usageByCategory":[]}));
+        s += &rec("y", json!({"type":"context-usage-preview"}));
+        let p = fx.write("projects/-w/s1.jsonl", &s);
+        let r = fx.index(&wb(&fx), &p);
+        assert_eq!(kinds(&r.events), ["assistant_message", "usage", "turn_end"]);
+        assert_eq!(r.status(), Status::Idle);
+        assert_eq!(r.unknown, ["type=context-usage", "type=context-usage-preview"]);
     }
 
     #[test]

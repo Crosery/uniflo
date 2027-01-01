@@ -602,6 +602,12 @@ impl UsageIndex {
         self.sources.get(path).map(Arc::as_ref)
     }
 
+    /// Metadata cannot be attributed to one transcript when native session ids collide.
+    pub(crate) fn sole_source(&self, key: &str) -> Option<(&PathBuf, &Arc<SourceLedger>)> {
+        let [slot] = self.owners.get(key)?.as_slice() else { return None };
+        self.sources.get_index(*slot)
+    }
+
     pub fn set_phase(&mut self, path: &Path, phase: Phase) -> bool {
         let Some(arc) = self.sources.get_mut(path) else { return false };
         if arc.phase != phase {

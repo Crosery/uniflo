@@ -78,6 +78,12 @@ impl LineDecoder for Factory {
                 }
             }
             "message" => message(v, id, t, cx),
+            // The completed text outcome references the prompting user message;
+            // the reply already emitted TurnEnd before the empty post-turn hook.
+            "agent_turn_outcome"
+                if str_of(v, "turnId").is_some_and(|id| !id.is_empty())
+                    && str_of(v, "resultKind") == Some("text")
+                    && str_of(v, "reason") == Some("completed") => {}
             "compaction_state" => {
                 let text = str_of(v, "summaryText").unwrap_or("").to_owned();
                 cx.emit(id, t, Body::System { subtype: "compact".into(), text });
@@ -236,6 +242,32 @@ mod tests {
         assert!(matches!(&r.events[4].body, Body::System { subtype, text } if subtype == "compact" && text == "sum"));
         assert_eq!(r.events[0].ts, 1790942400000);
         assert!(matches!(&r.events[5].body, Body::AssistantMessage { model: Some(m), .. } if m == "droid-m"));
+    }
+
+    #[test]
+    fn text_turn_outcome_does_not_repeat_the_reply_boundary() {
+        let fx = Fixture::new();
+        let mut s = msg("u", "user", json!("hello"));
+        s += &msg("a", "assistant", json!("done"));
+        s += &msg("hook", "user", json!([]));
+        s += &l(json!({"type":"agent_turn_outcome","turnId":"u","resultKind":"text","reason":"completed"}));
+        s += &l(json!({"type":"agent_turn_outcome","turnId":"u","resultKind":"new","reason":"completed"}));
+        s += &l(json!({"type":"agent_turn_outcome","turnId":"u","resultKind":"text","reason":"unknown"}));
+        s += &l(json!({"type":"agent_turn_outcome","resultKind":"text","reason":"completed"}));
+        s += &l(json!({"type":"agent_turn_outcome_v2"}));
+        let p = fx.write("sessions/-w/u-1.jsonl", &s);
+        let r = fx.index(&fa(&fx), &p);
+        assert_eq!(kinds(&r.events), ["user_message", "assistant_message", "turn_end"]);
+        assert_eq!(r.status(), Status::Idle);
+        assert_eq!(
+            r.unknown,
+            [
+                "type=agent_turn_outcome",
+                "type=agent_turn_outcome",
+                "type=agent_turn_outcome",
+                "type=agent_turn_outcome_v2"
+            ]
+        );
     }
 
     #[test]

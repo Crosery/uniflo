@@ -36,9 +36,40 @@ pub(crate) fn message(m: &Value, lid: &str, t: i64, cx: &mut Cx<'_, ()>) -> Opti
         role @ ("system" | "developer") => {
             cx.emit(lid, t, Body::System { subtype: role.to_owned(), text: text_of(content) });
         }
+        "custom" => {
+            // Extension context may be private. Only render explicitly visible text/image blocks,
+            // never the surrounding details or the JSON fallback for an unexpected payload.
+            let Some(subtype) = str_of(m, "customType").filter(|s| !s.is_empty()) else {
+                cx.unknown("message.role=custom");
+                return None;
+            };
+            match m.get("display").and_then(Value::as_bool) {
+                Some(false) if custom_content(content) => {}
+                Some(true) if custom_content(content) => {
+                    let body = Body::System { subtype: subtype.to_owned(), text: text_of(content) };
+                    if lid.is_empty() {
+                        cx.emit_at(t, body);
+                    } else {
+                        cx.emit(lid, t, body);
+                    }
+                }
+                _ => cx.unknown("message.role=custom"),
+            }
+        }
         role => cx.unknown(format!("message.role={role}")),
     }
     None
+}
+
+fn custom_content(content: &Value) -> bool {
+    content.is_string()
+        || content.as_array().is_some_and(|blocks| {
+            blocks.iter().all(|b| match str_of(b, "type") {
+                Some("text") => str_of(b, "text").is_some(),
+                Some("image") => b.get("text").is_none() && b.get("content").is_none(),
+                _ => false,
+            })
+        })
 }
 
 fn user(content: &Value, lid: &str, t: i64, cx: &mut Cx<'_, ()>) {
