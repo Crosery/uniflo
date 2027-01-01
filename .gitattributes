@@ -1,0 +1,2 @@
+# Frozen black-box programs must have the same bytes on every CI platform.
+/benchmark/** text eol=lf
