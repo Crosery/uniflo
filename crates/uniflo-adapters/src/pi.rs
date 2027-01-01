@@ -204,6 +204,17 @@ const IGNORED: &[&str] = &[
     "git_state",
 ];
 
+// Source exclusion needs a stricter match than the permissive display ID parser.
+fn omp_session_dir(name: &str) -> bool {
+    const STAMP: &[u8] = b"0000-00-00T00-00-00-000Z_";
+    name.len() > STAMP.len()
+        && STAMP.iter().zip(name.bytes()).all(
+            |(&expected, b)| {
+                if expected == b'0' { b.is_ascii_digit() } else { b == expected }
+            },
+        )
+}
+
 impl LineDecoder for PiFamily {
     type State = ();
 
@@ -216,6 +227,15 @@ impl LineDecoder for PiFamily {
     }
 
     fn is_source(&self, p: &Path) -> bool {
+        // omp's <ts>_<id>/changes.jsonl is the call/change/commit journal, not a subagent.
+        // A parent patch alone would otherwise create a session for it.
+        if self.info.id == "omp"
+            && p.ends_with("changes.jsonl")
+            && self.roots.iter().any(|root| p.strip_prefix(root).is_ok_and(|rel| rel.components().count() == 3))
+            && p.parent().and_then(Path::file_name).and_then(|s| s.to_str()).is_some_and(omp_session_dir)
+        {
+            return false;
+        }
         // `<id>.checkpoints.jsonl` and other dotted siblings are not transcripts.
         p.extension().is_some_and(|e| e == "jsonl")
             && p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| !s.contains('.'))
@@ -291,6 +311,11 @@ impl LineDecoder for PiFamily {
             }
             // Sums the subagent transcript's own usage, which is indexed as its own session.
             "child_usage_attributed" => {}
+            // Account affinity, not a model change. Never expose the account digest.
+            "credential_pin"
+                if self.info.id == "omp"
+                    && str_of(v, "provider").is_some_and(|s| !s.is_empty())
+                    && str_of(v, "hash").is_some_and(|s| !s.is_empty()) => {}
             "agent_status" => {
                 if let Some(s) = v.get("status").and_then(|s| string_of(s, "summary")) {
                     cx.emit(lid, t, Body::System { subtype: "agent_status".into(), text: s });
@@ -353,6 +378,90 @@ mod tests {
 
     fn l(v: Value) -> String {
         format!("{v}\n")
+    }
+
+    #[test]
+    fn omp_changes_journal_is_not_a_subagent() {
+        use uniflo_core::Adapter;
+
+        let fx = Fixture::new();
+        let a = fam(&fx);
+        let root = "-p/2026-10-01T16-35-54-766Z_parent";
+        let transcript = fx.write(&format!("{root}.jsonl"), &l(json!({"type":"session","cwd":"/proj"})));
+        let journal = l(json!({"type":"call","agent":"a","tool":"t","label":"x","start":1,"end":2,"script":"private"}))
+            + &l(json!({"type":"change","agent":"a","tool":"t","at":2,"path":"x","before":null,"after":"private"}))
+            + &l(json!({"type":"commit","agent":"a","at":3,"paths":["x"],"sha":"abc"}));
+        let changes = fx.write(&format!("{root}/changes.jsonl"), &journal);
+        assert!(a.source_for(&changes).is_none());
+        assert_eq!(a.discover(), [transcript]);
+        assert!(a.decoder.is_source(&fx.root().join("-p/changes.jsonl")));
+        for rel in [
+            "repo-TEST-PROJECT-2027_workspace/changes.jsonl",
+            "2026-10-01T16-35-54-766Z_project/changes.jsonl",
+            "-p/repo-TEST-PROJECT-2027_workspace/changes.jsonl",
+        ] {
+            assert!(a.decoder.is_source(&fx.root().join(rel)), "{rel}");
+        }
+        assert!(a.decoder.is_source(&fx.root().join(format!("{root}/changeset.jsonl"))));
+        let mut pi = fam(&fx);
+        pi.decoder.info.id = "pi";
+        assert!(pi.decoder.is_source(&changes));
+        // These generic tags are not reserved inside real transcripts.
+        let mixed = l(json!({"type":"session","cwd":"/proj"})) + &journal + &l(json!({"type":"future"}));
+        let p = fx.write("-p/changes.jsonl", &mixed);
+        let r = fx.index(&a, &p);
+        assert!(r.events.is_empty());
+        assert_eq!(r.unknown, ["type=call", "type=change", "type=commit", "type=future"]);
+    }
+
+    #[test]
+    fn omp_custom_display_and_pin_metadata_do_not_start_or_bill_a_turn() {
+        let fx = Fixture::new();
+        let a = fam(&fx);
+        let mut s = l(json!({"type":"session","cwd":"/proj"}));
+        s += &l(json!({"type":"credential_pin","id":"p","provider":"test","hash":"private"}));
+        s += &l(json!({"type":"message","id":"h","message":{"role":"custom","customType":"note","display":false,
+            "content":"private","attribution":"other","usage":{"output":999},"stopReason":"stop"}}));
+        s += &l(json!({"type":"message","id":"v","message":{"role":"custom","customType":"note","display":true,
+            "timestamp":1700000000000_i64,"content":[{"type":"text","text":"visible"},{"type":"image","data":"private"}],
+            "details":{"extra":"private"},"model":"ignored","usage":{"input":999},"stopReason":"stop"}}));
+        let p = fx.write("-p/session.jsonl", &s);
+        let r = fx.index(&a, &p);
+        assert!(r.unknown.is_empty(), "{:?}", r.unknown);
+        assert_eq!(kinds(&r.events), ["system"]);
+        let e = &r.events[0];
+        assert_eq!((&*e.id, e.ts), ("v", 1700000000000));
+        assert!(matches!(&e.body, Body::System {subtype,text} if subtype=="note" && text=="visible\n[image]"));
+        assert!(r.meta.model.is_none() && r.preview.is_none());
+        assert_eq!(r.status(), Status::Idle);
+    }
+
+    #[test]
+    fn omp_malformed_custom_and_pin_records_still_alert() {
+        let fx = Fixture::new();
+        let mut s = l(json!({"type":"session","cwd":"/proj"}));
+        s += &l(json!({"type":"credential_pin","hash":{},"provider":"test"}));
+        s += &l(json!({"type":"credential_pin_v2","hash":"private","provider":"test"}));
+        s += &l(json!({"type":"message","message":{"role":"custom","customType":"x","content":"private"}}));
+        s += &l(json!({"type":"message","message":{"role":"custom","customType":"x","display":true,
+            "content":{"data":"private"}}}));
+        s += &l(json!({"type":"message","message":{"role":"custom","customType":"x","display":true,
+            "content":[{"type":"text","content":{"data":"private"}}]}}));
+        s += &l(json!({"type":"message","message":{"role":"custom_v2","content":"private"}}));
+        let p = fx.write("-p/session.jsonl", &s);
+        let r = fx.index(&fam(&fx), &p);
+        assert!(r.events.is_empty());
+        assert_eq!(
+            r.unknown,
+            [
+                "type=credential_pin",
+                "type=credential_pin_v2",
+                "message.role=custom",
+                "message.role=custom",
+                "message.role=custom",
+                "message.role=custom_v2"
+            ]
+        );
     }
 
     #[test]

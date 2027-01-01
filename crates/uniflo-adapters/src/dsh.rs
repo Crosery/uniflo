@@ -14,7 +14,8 @@
 //! `assistant/chunk` streaming records are ignored); `tool/call` + `tool/result` pair on
 //! `callId` (the duplicate tool-call blocks inside the assistant message are dropped —
 //! the standalone records are authoritative). Session metadata lives in the first record
-//! (`session`: id/cwd/createdAt/parentSession), the current model in `request/context`.
+//! (`session`: id/cwd/createdAt/parentSession), with later `working-directory/change`
+//! and `request/context` records supplying the current cwd and model.
 //!
 //! Liveness: every session directory holds `session.lock`, held open by the harness
 //! process while the session is open — `lsof` maps lock files to pids exactly (Windows
@@ -25,13 +26,14 @@ use anyhow::Result;
 use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hasher};
 use std::io::{Cursor as BufCursor, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use uniflo_core::HarnessInfo;
 use uniflo_core::adapter::{
-    Adapter, Batch, Cursor as SrcCursor, HistoryQuery, LiveSession, MetaPatch, ReadOutput, Record,
+    Adapter, Batch, Cursor as SrcCursor, CwdReconciler, HistoryQuery, LiveSession, MetaPatch, ReadOutput, Record,
 };
 use uniflo_core::procs::ProcCache;
 use uniflo_core::util::{file_mtime_ms, home, json_arg, str_of, string_of, text_of, ts};
@@ -48,6 +50,8 @@ const REV_CHUNK: usize = 256 * 1024;
 const MAX_WINDOW: usize = 64 * 1024 * 1024;
 /// Cap for the persisted callId → tool-name map.
 const NAMES_CAP: usize = 512;
+/// A cwd change usually occupies a tiny frame. Do not replay large frames on follow.
+const MAX_CWD_FRAME: usize = 256 * 1024;
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 const ID: &str = "dsh";
 
@@ -109,6 +113,34 @@ struct State {
     names: HashMap<String, String>,
     /// Latest active model from `request/context` or `model/selection`.
     model: Option<String>,
+    /// A catch-up summary replays the header and may skip the latest directory change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cwd_seq: Option<u64>,
+    /// Persist only explicit changes; the header is not evidence of a later cwd.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cwd: Option<String>,
+    /// Compressed offset, length and fingerprint of the frame that supplied the cwd.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cwd_frame: Option<(u64, usize, u64)>,
+}
+
+fn fingerprint(bytes: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    h.write(bytes);
+    h.finish()
+}
+
+/// A longer file can be a replacement, not an append. Validate the actual change
+/// rather than its neighbours, which can be identical across two transcripts.
+fn retains_cwd(f: &mut std::fs::File, offset: u64, st: &State) -> Result<bool> {
+    let Some((pos, len, expected)) = st.cwd_frame else { return Ok(false) };
+    if !(1..=MAX_CWD_FRAME).contains(&len) || pos.saturating_add(len as u64) > offset {
+        return Ok(false);
+    }
+    f.seek(std::io::SeekFrom::Start(pos))?;
+    let mut buf = vec![0; len];
+    f.read_exact(&mut buf)?;
+    Ok(fingerprint(&buf) == expected)
 }
 
 /// One decoded frame: (decompressed body — one or more whole JSONL records —,
@@ -167,12 +199,12 @@ fn records(body: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// Decode every frame from `pos` to the end of `buf`, calling `f(record, frame_start,
-/// index_in_frame)` per record. Returns the offset just past the last frame consumed:
+/// index_in_frame, compressed_frame)` per record. Returns the offset just past the last frame consumed:
 /// a truncated trailing frame stops the walk at its start (it may complete later and
 /// must be re-read), while garbage bytes before a real next frame are resynced over.
 /// A body not newline-terminated keeps its last fragment (dsh flushes whole records,
 /// so a closed frame never splits a record; the fragment still parses as a record).
-fn forward_frames<F: FnMut(&[u8], usize, usize)>(buf: &[u8], pos: usize, mut f: F) -> usize {
+fn forward_frames<F: FnMut(&[u8], usize, usize, &[u8])>(buf: &[u8], pos: usize, mut f: F) -> usize {
     let mut dec = FrameDecoder::new();
     let mut p = match next_frame_pos(buf, pos) {
         Some(p) => p,
@@ -190,7 +222,7 @@ fn forward_frames<F: FnMut(&[u8], usize, usize)>(buf: &[u8], pos: usize, mut f: 
         };
         let Some(fr) = frame else { break };
         for (i, rec) in records(&fr.body).enumerate() {
-            f(rec, p, i);
+            f(rec, p, i, &buf[p..p + fr.consumed]);
         }
         p += fr.consumed;
     }
@@ -338,6 +370,28 @@ impl Adapter for Dsh {
         Ok(dedupe(events))
     }
 
+    fn cwd_reconciler(&self, full: &SrcCursor) -> Option<CwdReconciler> {
+        full.state.get("cwd_seq")?;
+        Some(|id, index, full| {
+            let n = full.state.get("cwd_seq")?.as_u64()?;
+            let cwd = str_of(&full.state, "cwd").filter(|s| !s.trim().is_empty())?;
+            if str_of(&full.state, "id") != Some(id)
+                || str_of(&index.state, "id") != Some(id)
+                || index.state.get("cwd_seq").and_then(Value::as_u64).is_some_and(|prev| prev >= n)
+            {
+                return None;
+            }
+            index.state["cwd_seq"] = n.into();
+            index.state["cwd"] = cwd.into();
+            if let Some(frame) = full.state.get("cwd_frame") {
+                index.state["cwd_frame"] = frame.clone();
+            } else if let Some(state) = index.state.as_object_mut() {
+                state.remove("cwd_frame");
+            }
+            Some(cwd.to_owned())
+        })
+    }
+
     fn live(&self) -> Option<Vec<LiveSession>> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
@@ -366,34 +420,43 @@ impl Adapter for Dsh {
 /// header is decoded (dsh names session dirs after the id; verified against the store).
 /// Read from `cursor` (or the whole file). A first read samples head + tail unless `whole`.
 fn decode_file(src: &Path, cursor: Option<&SrcCursor>, whole: bool) -> Result<ReadOutput> {
-    let md = std::fs::metadata(src)?;
+    let mut f = std::fs::File::open(src)?;
+    let md = f.metadata()?;
     let (size, mtime) = (md.len(), file_mtime_ms(&md));
     let mut st: State = cursor.and_then(|c| serde_json::from_value(c.state.clone()).ok()).unwrap_or_default();
     let mut out = ReadOutput::default();
-    let (bytes, start): (Vec<u8>, usize) = match cursor {
-        Some(c) if size < c.offset => {
-            out.reset = true;
-            (std::fs::read(src)?, 0)
-        }
-        Some(c) => {
-            let mut f = std::fs::File::open(src)?;
-            f.seek(std::io::SeekFrom::Start(c.offset))?;
-            let mut tail = Vec::new();
-            f.read_to_end(&mut tail)?;
-            if tail.len() as u64 > CATCHUP_MAX { (std::fs::read(src)?, 0) } else { (tail, c.offset as usize) }
-        }
-        None => (std::fs::read(src)?, 0),
-    };
+    let mut start = cursor.map_or(0, |c| c.offset);
+    if let Some(c) = cursor
+        && (size < c.offset
+            || size < c.size
+            || (size == c.size && mtime != c.mtime_ms)
+            || (size > c.size && st.cwd_seq.is_some() && !retains_cwd(&mut f, c.offset, &st)?))
+    {
+        out.reset = true;
+        st = State::default();
+        start = 0;
+    }
+    if size - start > CATCHUP_MAX {
+        start = 0;
+    }
+    f.seek(std::io::SeekFrom::Start(start))?;
+    let mut bytes = Vec::with_capacity((size - start) as usize);
+    f.take(size - start).read_to_end(&mut bytes)?;
+    let start = start as usize;
     out.summary = start == 0;
     let mut batch = Batch::default();
     let consumed = if start == 0 && !whole && bytes.len() > HEAD_BYTES + TAIL_BYTES {
         // Head sample, then the tail window; the middle is never replayed (history
         // decodes it from disk on demand).
-        let head_end = forward_frames(&bytes[..HEAD_BYTES], 0, |r, p, i| batch_record(&mut st, &mut batch, r, p, i));
+        let head_end =
+            forward_frames(&bytes[..HEAD_BYTES], 0, |r, p, i, frame| batch_record(&mut st, &mut batch, r, p, i, frame));
         let floor = align_frames(&bytes, head_end.max(bytes.len() - TAIL_BYTES));
-        floor + forward_frames(&bytes[floor..], 0, |r, p, i| batch_record(&mut st, &mut batch, r, floor + p, i))
+        floor
+            + forward_frames(&bytes[floor..], 0, |r, p, i, frame| {
+                batch_record(&mut st, &mut batch, r, floor + p, i, frame)
+            })
     } else {
-        forward_frames(&bytes, 0, |r, p, i| batch_record(&mut st, &mut batch, r, start + p, i))
+        forward_frames(&bytes, 0, |r, p, i, frame| batch_record(&mut st, &mut batch, r, start + p, i, frame))
     };
     batch.bytes = consumed as u64;
     // The header record is the first line; back-fill the session id slot and stamp
@@ -426,7 +489,7 @@ fn parse_record(raw: &[u8]) -> Option<Value> {
 }
 
 /// Decode one frame record into `batch`, appending events/meta/unknowns.
-fn batch_record(st: &mut State, batch: &mut Batch, raw: &[u8], pos: usize, idx: usize) {
+fn batch_record(st: &mut State, batch: &mut Batch, raw: &[u8], pos: usize, idx: usize, frame: &[u8]) {
     let Some(v) = parse_record(raw) else {
         batch.bad_lines += 1;
         return;
@@ -438,6 +501,9 @@ fn batch_record(st: &mut State, batch: &mut Batch, raw: &[u8], pos: usize, idx: 
         batch.items.push((id.clone(), Record::Event(e)));
     }
     if let Some(m) = d.meta {
+        if m.cwd.is_some() && st.cwd_seq.is_some() {
+            st.cwd_frame = (frame.len() <= MAX_CWD_FRAME).then(|| (pos as u64, frame.len(), fingerprint(frame)));
+        }
         batch.items.push((id, Record::Meta(m)));
     }
     batch.unknown.extend(d.unknown);
@@ -512,9 +578,34 @@ fn decode(v: &Value, pos: usize, idx: usize, ev: &mut EventD, st: &mut State) {
                 st.id = Some(sid);
             }
             let m = ev.meta();
-            m.cwd = string_of(v, "cwd");
+            if st.cwd_seq.is_none() {
+                m.cwd = string_of(v, "cwd");
+            }
             m.started_at = ts(v.get("createdAt").unwrap_or(&Value::Null));
             m.parent = string_of(v, "parentSession");
+        }
+        "working-directory/change" => {
+            let (Some(n), Some(cwd)) = (seq, str_of(d, "cwd").filter(|s| !s.trim().is_empty())) else {
+                ev.unknown(t);
+                return;
+            };
+            if st.cwd_seq.is_none_or(|last| n >= last) {
+                st.cwd_seq = Some(n);
+                st.cwd = Some(cwd.to_owned());
+                ev.meta().cwd.clone_from(&st.cwd);
+            }
+        }
+        // Optional translations decorate the original message; they are not another
+        // assistant reply or a tool execution. Keep unfamiliar plugin records visible.
+        "plugin:translator/request" | "plugin:translator/result" => {
+            let known = if t == "plugin:translator/request" {
+                ["provider", "recipe", "sourceLanguage", "targetLanguage"].iter().all(|k| str_of(d, k).is_some())
+            } else {
+                d.get("requestSeq").is_some_and(Value::is_u64)
+            };
+            if v.get("ignorable").and_then(Value::as_bool) != Some(true) || str_of(d, "text").is_none() || !known {
+                ev.unknown(t);
+            }
         }
         "turn/start" => {
             let n = d.get("turn").and_then(Value::as_u64).unwrap_or(0);
@@ -1096,6 +1187,251 @@ mod tests {
         assert!(r.unknown.is_empty(), "{:?}", r.unknown);
         assert_eq!(r.bad_lines, 0);
         assert!(r.events.is_empty(), "{:?}", kinds(&r.events));
+    }
+
+    #[test]
+    fn translator_sidecars_do_not_repeat_messages_or_hide_other_plugins() {
+        let fx = Fixture::new();
+        let a = dsh(&fx);
+        let lines = [
+            header("s1"),
+            rec("assistant/message", 1, json!({"message":{"id":"m","content":[{"type":"reasoning","text":"plan"}]}})),
+            json!({"type":"plugin:translator/request","ignorable":true,"seq":2,"time":2,
+                "data":{"provider":"p","recipe":"r","sourceLanguage":"en","targetLanguage":"fr","text":"plan"}}),
+            json!({"type":"plugin:translator/result","ignorable":true,"seq":3,"time":3,
+                "data":{"requestSeq":2,"text":"projet"}}),
+            rec("assistant/message", 4, json!({"message":{"id":"a","content":[{"type":"text","text":"done"}]}})),
+        ];
+        let p = session(&fx, "session.jsonl.zstd", &multi_frame(&lines));
+        let r = fx.index(&a, &p);
+        assert!(r.unknown.is_empty(), "{:?}", r.unknown);
+        assert_eq!(kinds(&r.events), ["reasoning", "assistant_message"]);
+        assert!(matches!(&r.events[0].body, Body::Reasoning { text } if text == "plan"));
+        assert!(matches!(&r.events[1].body, Body::AssistantMessage { text, .. } if text == "done"));
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&p)
+            .unwrap()
+            .write_all(&multi_frame(&[
+                json!({"type":"plugin:translator/new","ignorable":true,"data":{}}),
+                json!({"type":"plugin:translator/result","ignorable":true,"data":{"text":"missing link"}}),
+                rec("plugin:translator/request", 5, json!({"text":"unknown"})),
+            ]))
+            .unwrap();
+        assert_eq!(
+            fx.index(&a, &p).unknown,
+            ["type=plugin:translator/new", "type=plugin:translator/result", "type=plugin:translator/request"]
+        );
+    }
+
+    #[tokio::test]
+    async fn working_directory_changes_update_engine_metadata_without_replaying_old_cwd() {
+        use uniflo_core::{Engine, EngineOptions};
+        let fx = Fixture::new();
+        let change =
+            |seq: u64, cwd: &str| json!({"type":"working-directory/change","seq":seq,"time":seq,"data":{"cwd":cwd}});
+        let p = session(&fx, "session.jsonl.zstd", &frames(&[header("s1"), change(2, "/first")]));
+        let opts = EngineOptions { cache_path: None, usage: false, data_dir: None, ..Default::default() };
+        let engine = Engine::new(vec![Arc::new(dsh(&fx))], opts);
+        engine.index();
+        let cwd = || engine.session("dsh:s1").unwrap().cwd;
+        assert_eq!(cwd().as_deref(), Some("/first"));
+        let append = |lines: &[Value]| {
+            std::fs::OpenOptions::new().append(true).open(&p).unwrap().write_all(&multi_frame(lines)).unwrap();
+        };
+        append(&[change(3, "/next")]);
+        engine.notify_path(p.clone()).await;
+        assert_eq!(cwd().as_deref(), Some("/next"));
+        append(&[header("s1"), change(2, "/first")]);
+        engine.notify_path(p.clone()).await;
+        assert_eq!(cwd().as_deref(), Some("/next"));
+        assert!(engine.stats().unknown.is_empty());
+        append(&[change(4, "  "), rec("working-directory/change", 5, json!({"cwd":false}))]);
+        engine.notify_path(p.clone()).await;
+        assert_eq!(cwd().as_deref(), Some("/next"));
+        let r = fx.index(&dsh(&fx), &p);
+        assert!(r.events.is_empty());
+        assert_eq!(r.unknown, ["type=working-directory/change"; 2]);
+        std::fs::write(&p, frames(&[header("s1")])).unwrap();
+        engine.notify_path(p.clone()).await;
+        assert_eq!(cwd().as_deref(), Some("/w"), "a replaced transcript starts afresh");
+    }
+
+    #[test]
+    fn cwd_frame_anchor_allows_incremental_append_but_missing_proof_resets() {
+        let fx = Fixture::new();
+        let a = dsh(&fx);
+        let p = session(
+            &fx,
+            "session.jsonl.zstd",
+            &multi_frame(&[header("s1"), rec("working-directory/change", 1, json!({"cwd":"/next"}))]),
+        );
+        let mut cursor = a.read(&p, None).unwrap().cursor;
+        let tail = frame(&rec("turn/start", 2, json!({"turn":2})));
+        std::fs::OpenOptions::new().append(true).open(&p).unwrap().write_all(&tail).unwrap();
+        let follow = a.read(&p, Some(&cursor)).unwrap();
+        assert!(!follow.reset && !follow.summary);
+        assert_eq!(follow.batch.bytes, tail.len() as u64);
+        assert_eq!(follow.batch.items.len(), 1);
+        cursor.state.as_object_mut().unwrap().remove("cwd_frame");
+        assert!(a.read(&p, Some(&cursor)).unwrap().reset);
+    }
+
+    #[test]
+    fn same_size_replacement_cannot_reuse_cached_cwd() {
+        check_replaced_cwd(false);
+    }
+
+    #[test]
+    fn longer_replacement_cannot_reuse_cached_cwd() {
+        check_replaced_cwd(true);
+    }
+
+    fn check_replaced_cwd(longer: bool) {
+        use uniflo_core::{Engine, EngineOptions};
+        let fx = Fixture::new();
+        let open = || {
+            let opts = EngineOptions {
+                cache_path: Some(fx.root().join("index.json")),
+                usage: true,
+                data_dir: None,
+                ..Default::default()
+            };
+            let engine = Engine::new(vec![Arc::new(dsh(&fx))], opts);
+            engine.index();
+            engine
+        };
+        let transcript = |n: u64, cwd: &str| {
+            frames(&[
+                header("s1"),
+                json!({"type":"working-directory/change","time":n,"seq":n,"data":{"cwd":cwd}}),
+                rec("assistant/chunk", 10, json!({"text":"same trailing frame"})),
+            ])
+        };
+        let old = transcript(9, "/old");
+        let p = session(&fx, "session.jsonl.zstd", &old);
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
+        let original = open();
+        assert!(original.index_usage().ready);
+        let cursor = dsh(&fx).read(&p, None).unwrap().cursor;
+        drop(original);
+        assert!(!fx.root().join("index.json").exists());
+        let mut replacement = transcript(1, "/new");
+        assert_eq!(replacement.len(), old.len());
+        if longer {
+            replacement.extend(frame(&rec("turn/end", 11, json!({"turn":1}))));
+        }
+        std::fs::write(&p, replacement).unwrap();
+        let fresh = open();
+        assert_eq!(fresh.session("dsh:s1").unwrap().cwd.as_deref(), Some("/new"));
+        let (_, mut rx, _) = fresh.subscribe(None);
+        assert!(fresh.index_usage().ready);
+        assert_eq!(fresh.session("dsh:s1").unwrap().cwd.as_deref(), Some("/new"));
+        assert!(rx.try_recv().is_err(), "never announce the old directory");
+        assert!(dsh(&fx).read(&p, Some(&cursor)).unwrap().reset);
+    }
+
+    #[test]
+    fn cwd_reconciliation_accepts_legacy_cursor_and_preserves_unrelated_state() {
+        let fx = Fixture::new();
+        let adapter = dsh(&fx);
+        let mut index =
+            SrcCursor { state: json!({"id":"s1","model":"local","names":{"t":"list"}}), ..Default::default() };
+        assert!(adapter.cwd_reconciler(&index).is_none());
+        let full =
+            SrcCursor { state: json!({"id":"s1","model":"other","cwd_seq":3,"cwd":"/new"}), ..Default::default() };
+        let merge = adapter.cwd_reconciler(&full).unwrap();
+        assert_eq!(merge("s2", &mut index, &full), None);
+        assert_eq!(merge("s1", &mut index, &full).as_deref(), Some("/new"));
+        assert_eq!(index.state, json!({"id":"s1","model":"local","names":{"t":"list"},"cwd_seq":3,"cwd":"/new"}));
+        assert_eq!(merge("s1", &mut index, &full), None);
+        index.state["cwd_seq"] = 4.into();
+        assert_eq!(merge("s1", &mut index, &full), None);
+    }
+
+    #[test]
+    fn mid_file_cwd_reconciles_on_build_restore_and_follow_without_overwriting_newer_metadata() {
+        use uniflo_core::{Engine, EngineOptions};
+        use uniflo_schema::Envelope;
+        let fx = Fixture::new();
+        let change =
+            |seq: u64, cwd: &str| json!({"type":"working-directory/change","seq":seq,"time":seq,"data":{"cwd":cwd}});
+        let pad = |seed| rec("assistant/chunk", 1, json!({"text":noise(seed)}));
+        let p = session(
+            &fx,
+            "session.jsonl.zstd",
+            &frames(&[
+                header("s1"),
+                change(1, "/early"),
+                pad(3),
+                change(3, "/middle"),
+                pad(4),
+                rec("turn/end", 5, json!({"turn":1})),
+            ]),
+        );
+        let open = || {
+            let opts = EngineOptions {
+                cache_path: Some(fx.root().join("index.json")),
+                usage: true,
+                data_dir: None,
+                ..Default::default()
+            };
+            let engine = Engine::new(vec![Arc::new(dsh(&fx))], opts);
+            engine.index();
+            engine
+        };
+        let assert_reconciled = |engine: Arc<Engine>| {
+            let before = engine.session("dsh:s1").unwrap();
+            assert_eq!(before.cwd.as_deref(), Some("/early"), "the summary must skip the middle frame");
+            let (_, mut rx, _) = engine.subscribe(None);
+            assert!(engine.index_usage().ready);
+            let after = engine.session("dsh:s1").unwrap();
+            assert_eq!(after.cwd.as_deref(), Some("/middle"));
+            assert_eq!((after.status, after.updated_at), (before.status, before.updated_at));
+            assert!(matches!(rx.try_recv().unwrap().as_ref(), Envelope::Session {session,..} if session == &after));
+            assert!(rx.try_recv().is_err(), "no replay or duplicate notification");
+            engine
+        };
+        // Only the usage cache survives the first restart, not the summary index.
+        drop(assert_reconciled(open()));
+        assert!(fx.root().join("usage-v1.json").is_file());
+        drop(assert_reconciled(open()));
+        // The restored usage cursor now trails the index by a non-billable frame.
+        let append = |line: Value| {
+            std::fs::OpenOptions::new().append(true).open(&p).unwrap().write_all(&frame(&line)).unwrap();
+        };
+        append(rec("assistant/chunk", 6, json!({})));
+        let restored = assert_reconciled(open());
+        restored.save_cache().unwrap();
+        drop(restored);
+        append(change(2, "/old"));
+        let indexed = open();
+        assert_eq!(indexed.session("dsh:s1").unwrap().cwd.as_deref(), Some("/middle"));
+        drop(indexed);
+
+        // Follow has advanced the index beyond the restored ledger. Never publish its stale cwd.
+        append(change(7, "/latest"));
+        let advanced = open();
+        assert_eq!(advanced.session("dsh:s1").unwrap().cwd.as_deref(), Some("/latest"));
+        let (_, mut rx, _) = advanced.subscribe(None);
+        advanced.index_usage();
+        assert_eq!(advanced.session("dsh:s1").unwrap().cwd.as_deref(), Some("/latest"));
+        assert!(rx.try_recv().is_err());
+        drop(advanced);
+
+        // A replacement at the same path can legitimately restart with a lower sequence.
+        std::fs::write(&p, frames(&[header("s1"), change(1, "/replacement")])).unwrap();
+        let replaced = open();
+        let (_, mut rx, _) = replaced.subscribe(None);
+        replaced.index_usage();
+        assert_eq!(replaced.session("dsh:s1").unwrap().cwd.as_deref(), Some("/replacement"));
+        assert!(rx.try_recv().is_err(), "do not publish the previous transcript's directory");
     }
 
     #[test]

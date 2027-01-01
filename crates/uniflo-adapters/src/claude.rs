@@ -149,6 +149,10 @@ impl LineDecoder for ClaudeFamily {
 
     fn decode(&self, v: &Value, cx: &mut Cx<'_, ()>) {
         let ty = str_of(v, "type").unwrap_or("");
+        // Private routing metadata must not overwrite session fields either.
+        if ty == "api-request-route" {
+            return;
+        }
         let t = v.get("timestamp").and_then(ts).unwrap_or(0);
         if let Some(cwd) = string_of(v, "cwd") {
             cx.meta().cwd = Some(cwd);
@@ -507,6 +511,24 @@ mod tests {
         assert!(!d.is_source(&fx.root().join("-w/root-sess/tool-results/x.jsonl")));
         assert!(!d.is_source(&fx.root().join("top.jsonl")));
         assert!(d.is_source(&sub));
+    }
+
+    #[test]
+    fn coverage_request_route_is_private_metadata_not_a_transcript() {
+        let fx = Fixture::new();
+        let a = fam(fx.root());
+        let mut s = line(json!({"type":"user","uuid":"u","message":{"content":"hello"}}));
+        s += &line(
+            json!({"type":"api-request-route","sessionId":"s","provider":"test","cwd":"/not-the-session","credential":"synthetic"}),
+        );
+        s += &line(json!({"type":"api-request-route-v2"}));
+        let p = fx.write("-w/s.jsonl", &s);
+        let r = fx.index(&a, &p);
+        assert_eq!(r.unknown, ["type=api-request-route-v2"]);
+        assert_eq!(r.events.len(), 1);
+        assert!(matches!(&r.events[0].body, Body::UserMessage { text, .. } if text == "hello"));
+        assert!(r.meta.cwd.is_none());
+        assert!(r.meta.model.is_none());
     }
 
     #[test]

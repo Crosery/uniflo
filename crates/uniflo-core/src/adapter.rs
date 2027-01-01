@@ -95,6 +95,10 @@ pub struct LiveSession {
     pub status: Option<Status>,
 }
 
+/// Merge only a newer directory change from a full cursor into an index cursor at
+/// the same source position. Runs under the state lock: no I/O or transcript reads.
+pub type CwdReconciler = fn(id: &str, index: &mut Cursor, full: &Cursor) -> Option<String>;
+
 pub trait Adapter: Send + Sync + 'static {
     fn info(&self) -> HarnessInfo;
 
@@ -167,6 +171,12 @@ pub trait Adapter: Send + Sync + 'static {
     /// Directories whose changes should trigger [`Adapter::live`].
     fn live_roots(&self) -> Vec<PathBuf> {
         Vec::new()
+    }
+
+    /// Opt in only if this full-read cursor contains an authoritative cwd change
+    /// that a single-session head/tail summary may have missed.
+    fn cwd_reconciler(&self, _full: &Cursor) -> Option<CwdReconciler> {
+        None
     }
 
     /// What a user-confirmed cleanup of session `id` moves to the trash: its transcript plus

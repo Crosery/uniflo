@@ -2,7 +2,7 @@
 
 > 已支持的 harness、各自的存储与回合信号、是否支持会话清理，跨平台路径映射（macOS、Linux、Windows），以及新增一个 harness 的步骤。
 
-状态：`current` · 更新：2026-12-12
+状态：`current` · 更新：2027-01-01
 
 ## 已支持
 
@@ -43,12 +43,22 @@
 | `craft` | Craft Agents | `~/.craft-agent/workspaces/<工作区>/sessions/<会话>/session.jsonl`，id 为 `<工作区>/<会话>`；不读工作区 `config.json`（含 token） | JSONL，首行 SessionHeader；整文件重写（临时文件 → 删除 → 改名），每次整源重读 | 末条助手文本之后没有工具行 | — | — |
 | `devin` | Devin CLI | `cli/sessions.db`，数据根依次 `$XDG_DATA_HOME/devin`、`~/.local/share/devin`、`~/Library/Application Support/devin`、`%APPDATA%\devin`，取第一个有库的 | SQLite（消息树，展示 `main_chain_id` 主链；`hidden = 1` 不列出） | 无工具调用的助手消息 | — | `devin --resume <id>`（需 cwd） |
 
-- **未经真机验证**：`deveco`、`kiro`、`copilot`、`openclaw`、`codebuddy`、`craft`、`devin` 本机没有数据；`kimi` 本机只有不含对话的空壳会话（不列出），对话映射同样未经真机验证；`cursor` 的 IDE 元数据补全与旧版 IDE 会话本机无可匹配数据（transcript id 与 IDE composer 不重合，库里没有消息行）。这些映射只由合成夹具测试覆盖。
+- **未经真机验证**：`deveco`、`kiro`、`copilot`、`openclaw`、`craft`、`devin` 本机没有数据；`kimi` 本机只有不含对话的空壳会话（不列出），对话映射同样未经真机验证；`cursor` 的 IDE 元数据补全与旧版 IDE 会话本机无可匹配数据（transcript id 与 IDE composer 不重合，库里没有消息行）。这些映射只由合成夹具测试覆盖。
 - 环境变量覆盖（`KIMI_CODE_HOME`、`COPILOT_HOME`、`OPENCLAW_STATE_DIR`、`CODEBUDDY_CONFIG_DIR`、`XDG_DATA_HOME` / `APPDATA`）只在该目录确有会话数据时采用，否则回落默认位置。
 - 恢复命令列只记录各 harness 的命令行写法，Uniflo 不执行；"需 cwd" 表示要在会话的工作目录下执行。
 - `craft` 的 id 含 `/`，请求 `/v1/sessions/{key}` 时 key 必须百分号编码（CLI 与网页演示已编码）。Craft 的 Claude 引擎同时在 `~/.claude/projects` 写自己的 transcript（索引为 `claude`），同一对话会在两个 harness 各出现一次；用量只记在 `claude`。
 
 Pi 系列和 Prime 共用 `pi_message.rs` 解析消息块。`pi.rs` 与 `prime.rs` 分别处理计费、报错与回合结束信号。纯文本回复缺少 `stopReason` 时，前者补 `stop`，后者保留空原因。
+
+## 旁路记录和补充事件
+
+会话与旁路日志可以共用扩展名。识别时同时检查来源和结构；未识别的新类型继续进入 `stats.unknown`。以下按各适配器的合成回归和 2027-01-01 本机只读结构统计核实：
+
+- Claude 的 `api-request-route` 只记录请求路由，不能作为会话目录、模型或正文。Codex 的 `additional_tools` 声明可用工具，`configuration_update` 记录推理档位，均不代表执行；`magpie_reasoning` 只取 `summary_text` 文本，不展开扩展对象。
+- omp 专用的 `<项目>/<时间戳>_<id>/changes.jsonl` 是 `call/change/commit` 变更日志，不是子会话。主转录出现同名记录仍报警。账户绑定 `credential_pin` 不进入消息；Pi 系列 `custom` 角色仅在显式 `display=true` 时展示为系统消息，不从隐藏扩展块计费。
+- Prime 在 `session-artifacts/<id>/inbox.jsonl` 中的 `kind=counter` 与非负整型 `nextId` 是计数器，既不是会话也不是清理目标。Gemini 仅识别独立的 `$rewindTo` 字符串标记。历史是归档视角，回退前的消息仍保留，不重发也不删除。其他无类型对象仍报告。
+- WorkBuddy 和 CodeBuddy 的 `context-usage` 是上下文占用快照，不重复累加费用。CodeBuddy 编排日志 `run_started/run_finished/agent_started/agent_finished` 不复述工作会话。嵌套 `ptc-execution` 的工具调用与返回按容器和内层 ID 一起配对，`call_id` 为 `ptc:<容器 UTF-8 字节数>:<容器>:<内层>`；外置输出只显示占位符，不访问引用。缺口显示系统提示，单边记录不补造。
+- Factory 的 `agent_turn_outcome` 完成记录不重复结束已由文本回复结束的回合。dsh 的可忽略翻译请求与结果仅装饰原消息，`working-directory/change` 则按序号更新目录，比旧头记录优先。
 
 ## usage 口径
 

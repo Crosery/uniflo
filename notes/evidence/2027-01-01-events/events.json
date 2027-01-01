@@ -1,0 +1,150 @@
+{
+  "sessions": 11856,
+  "files": 12263,
+  "stats": {
+    "bad_lines": 0,
+    "read_errors": 0,
+    "index_ms": 7760,
+    "unknown_groups": 0,
+    "unknown_total": 0,
+    "bytes": 2749540907
+  },
+  "harnesses": [
+    {
+      "id": "claude",
+      "sessions": 215
+    },
+    {
+      "id": "qoder",
+      "sessions": 23
+    },
+    {
+      "id": "qwen",
+      "sessions": 16
+    },
+    {
+      "id": "codex",
+      "sessions": 95
+    },
+    {
+      "id": "pi",
+      "sessions": 136
+    },
+    {
+      "id": "omp",
+      "sessions": 2328
+    },
+    {
+      "id": "crosery",
+      "sessions": 8
+    },
+    {
+      "id": "commandcode",
+      "sessions": 2
+    },
+    {
+      "id": "prime",
+      "sessions": 849
+    },
+    {
+      "id": "cline",
+      "sessions": 0
+    },
+    {
+      "id": "roo",
+      "sessions": 0
+    },
+    {
+      "id": "kodu",
+      "sessions": 0
+    },
+    {
+      "id": "gemini",
+      "sessions": 459
+    },
+    {
+      "id": "antigravity",
+      "sessions": 4293
+    },
+    {
+      "id": "opencode",
+      "sessions": 530
+    },
+    {
+      "id": "kilo",
+      "sessions": 43
+    },
+    {
+      "id": "zcode",
+      "sessions": 5
+    },
+    {
+      "id": "mimocode",
+      "sessions": 1473
+    },
+    {
+      "id": "deveco",
+      "sessions": 0
+    },
+    {
+      "id": "workbuddy",
+      "sessions": 47
+    },
+    {
+      "id": "minimax",
+      "sessions": 13
+    },
+    {
+      "id": "hermes",
+      "sessions": 71
+    },
+    {
+      "id": "factory",
+      "sessions": 8
+    },
+    {
+      "id": "reasonix",
+      "sessions": 1
+    },
+    {
+      "id": "cursor",
+      "sessions": 9
+    },
+    {
+      "id": "dsh",
+      "sessions": 1099
+    },
+    {
+      "id": "grok",
+      "sessions": 2
+    },
+    {
+      "id": "kiro",
+      "sessions": 0
+    },
+    {
+      "id": "kimi",
+      "sessions": 6
+    },
+    {
+      "id": "codebuddy",
+      "sessions": 125
+    },
+    {
+      "id": "copilot",
+      "sessions": 0
+    },
+    {
+      "id": "devin",
+      "sessions": 0
+    },
+    {
+      "id": "craft",
+      "sessions": 0
+    },
+    {
+      "id": "openclaw",
+      "sessions": 0
+    }
+  ]
+}
