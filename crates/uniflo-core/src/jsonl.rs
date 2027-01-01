@@ -917,17 +917,22 @@ fn trim_line(mut l: &[u8]) -> &[u8] {
 fn read_range(f: &mut File, start: u64, end: u64) -> Result<Vec<u8>> {
     let len = end.saturating_sub(start) as usize;
     let mut buf = vec![0u8; len];
+    let got = read_at(f, start, &mut buf)?;
+    buf.truncate(got);
+    Ok(buf)
+}
+
+fn read_at(f: &mut File, start: u64, buf: &mut [u8]) -> std::io::Result<usize> {
     f.seek(SeekFrom::Start(start))?;
     let mut got = 0;
-    while got < len {
+    while got < buf.len() {
         let n = f.read(&mut buf[got..])?;
         if n == 0 {
             break;
         }
         got += n;
     }
-    buf.truncate(got);
-    Ok(buf)
+    Ok(got)
 }
 
 /// Read from `start`, growing the window until it holds at least one newline (or EOF / cap).
@@ -1009,9 +1014,18 @@ impl<'f> RevLines<'f> {
             }
             let chunk = REV_CHUNK.max(self.buf.len() as u64);
             let new_start = self.buf_start.saturating_sub(chunk);
-            let mut head = read_range(self.f, new_start, self.buf_start).map_err(std::io::Error::other)?;
-            head.extend_from_slice(&self.buf);
-            self.buf = head;
+            // Reuse the previous window. Move only the incomplete first line;
+            // never allocate another full window just to prepend a block.
+            let prefix = (self.buf_start - new_start) as usize;
+            let tail = self.buf.len();
+            self.buf.resize(prefix + tail, 0);
+            self.buf.copy_within(..tail, prefix);
+            let got = read_at(self.f, new_start, &mut self.buf[..prefix])?;
+            if got < prefix {
+                // A concurrent truncate is a short read, not a run of NULs.
+                self.buf.copy_within(prefix.., got);
+                self.buf.truncate(got + tail);
+            }
             self.buf_start = new_start;
         }
     }
@@ -1323,6 +1337,31 @@ mod tests {
             got.push((pos, String::from_utf8(l).unwrap()));
         }
         assert_eq!(got, vec![(7, "ccc".into()), (6, "".into()), (3, "bb".into()), (0, "a\r".into())]);
+    }
+
+    #[test]
+    fn reverse_window_reuses_storage_across_oversized_lines_and_nonzero_cursors() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f");
+        let lines = ["首行", &"a".repeat(REV_CHUNK as usize - 1), "", &"文".repeat(REV_CHUNK as usize + 1), "last"];
+        let input = lines.join("\n");
+        std::fs::write(&p, &input).unwrap();
+        let mut file = File::open(&p).unwrap();
+        for end in [input.len() + 13, input.len(), input.len() - 4, input.len() - 5] {
+            let mut reader = RevLines::new(&mut file, end as u64);
+            let mut starts = input[..end.min(input.len())]
+                .split_terminator('\n')
+                .scan(0, |off, line| {
+                    let pos = *off;
+                    *off += line.len() + 1;
+                    Some((pos as u64, line.as_bytes()))
+                })
+                .collect::<Vec<_>>();
+            while let Some(expected) = starts.pop() {
+                assert_eq!(reader.next_slice().unwrap(), Some(expected));
+            }
+            assert!(reader.next_slice().unwrap().is_none());
+        }
     }
 
     /// Fragments `{"f":"…"}` accumulate in state until `{"t":"end"}`; open text is flushed partial.
