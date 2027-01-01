@@ -1,0 +1,128 @@
+{
+  "108": {
+    "same_states": 101,
+    "base": {
+      "count": 108,
+      "ms": {
+        "count": 101,
+        "p50": 31.7,
+        "p95": 34.4,
+        "p99": 34.8,
+        "max": 35,
+        "total": 3156.3
+      },
+      "failures": 0,
+      "visible": 71,
+      "reused": 0,
+      "reusedBar": 0,
+      "errors": 0,
+      "TaskDuration": 1.445925,
+      "ScriptDuration": 0.420577,
+      "LayoutDuration": 0.26088,
+      "RecalcStyleDuration": 0.17919600000000002,
+      "HeapUsedMB": [
+        1.881,
+        2.176,
+        2.056
+      ],
+      "nodes": [
+        7677,
+        13855,
+        7597
+      ]
+    },
+    "final": {
+      "count": 108,
+      "ms": {
+        "count": 101,
+        "p50": 31.3,
+        "p95": 33.1,
+        "p99": 39.6,
+        "max": 24356,
+        "total": 27367.9
+      },
+      "failures": 0,
+      "visible": 101,
+      "reused": 101,
+      "reusedBar": 101,
+      "errors": 0,
+      "TaskDuration": 24.940889,
+      "ScriptDuration": 24.438817,
+      "LayoutDuration": 0.042889,
+      "RecalcStyleDuration": 0.043771000000000004,
+      "HeapUsedMB": [
+        1.886,
+        2.072,
+        1.96
+      ],
+      "nodes": [
+        7678,
+        8593,
+        7598
+      ]
+    }
+  },
+  "2736": {
+    "same_states": 101,
+    "base": {
+      "count": 2736,
+      "ms": {
+        "count": 101,
+        "p50": 179.7,
+        "p95": 234.9,
+        "p99": 249.7,
+        "max": 261.6,
+        "total": 19130.9
+      },
+      "failures": 0,
+      "visible": 71,
+      "reused": 0,
+      "reusedBar": 0,
+      "errors": 0,
+      "TaskDuration": 20.452413,
+      "ScriptDuration": 7.003882,
+      "LayoutDuration": 5.362915999999999,
+      "RecalcStyleDuration": 3.364039,
+      "HeapUsedMB": [
+        3.139,
+        19.276,
+        3.272
+      ],
+      "nodes": [
+        52646,
+        369670,
+        52566
+      ]
+    },
+    "final": {
+      "count": 2736,
+      "ms": {
+        "count": 101,
+        "p50": 27,
+        "p95": 32.7,
+        "p99": 33.5,
+        "max": 34.1,
+        "total": 2728.1
+      },
+      "failures": 0,
+      "visible": 101,
+      "reused": 101,
+      "reusedBar": 101,
+      "errors": 0,
+      "TaskDuration": 2.648541,
+      "ScriptDuration": 0.43209,
+      "LayoutDuration": 0.082159,
+      "RecalcStyleDuration": 0.084264,
+      "HeapUsedMB": [
+        3.247,
+        3.973,
+        3.323
+      ],
+      "nodes": [
+        52647,
+        58339,
+        52567
+      ]
+    }
+  }
+}
