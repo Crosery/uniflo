@@ -219,19 +219,70 @@ pub fn search_refs<'a, S: Borrow<Session>>(sessions: &'a [S], q: &Query, limit: 
     if q.text.is_empty() {
         return filtered.take(limit).map(|s| Hit { session: s, score: 0 }).collect();
     }
+    if limit == 0 {
+        return Vec::new();
+    }
     let pattern = Pattern::parse(&q.text, CaseMatching::Smart, Normalization::Smart);
-    let mut hits: Vec<Hit<'a>> = FUZZY_SCRATCH.with(|cell| {
+    // Nucleo is the only parser and scorer. A required ASCII atom must occur
+    // in order even under smart case. Only reject on text for which Unicode
+    // folding cannot introduce additional ASCII matches.
+    let required = pattern
+        .atoms
+        .iter()
+        .filter(|a| !a.negative)
+        .filter_map(|atom| match atom.needle_text() {
+            Utf32Str::Ascii(bytes) if bytes.len() >= 2 => Some(bytes),
+            _ => None,
+        })
+        .max_by_key(|bytes| bytes.len());
+    let mut hits = FUZZY_SCRATCH.with(|cell| {
         let (matcher, buf, hay) = &mut *cell.borrow_mut();
         filtered
-            .filter_map(|s| {
+            .enumerate()
+            .filter_map(|(order, s)| {
                 haystack(s, hay);
-                pattern.score(Utf32Str::new(hay, buf), matcher).map(|score| Hit { session: s, score })
+                if let Some(atom) = required
+                    && !ascii_subsequence(hay.as_bytes(), atom)
+                    && (hay.is_ascii() || simple_text(hay))
+                {
+                    return None;
+                }
+                let text = if !hay.is_ascii() && !hay.contains('\r') && simple_text(hay) {
+                    // ASCII, ideographs and U+2026 have single-codepoint
+                    // graphemes here. CRLF and every other script use Nucleo.
+                    buf.clear();
+                    buf.extend(hay.chars());
+                    Utf32Str::Unicode(buf)
+                } else {
+                    Utf32Str::new(hay, buf)
+                };
+                pattern.score(text, matcher).map(|score| (order, Hit { session: s, score }))
             })
-            .collect()
+            .collect::<Vec<_>>()
     });
-    hits.sort_by(|a, b| b.score.cmp(&a.score).then(b.session.updated_at.cmp(&a.session.updated_at)));
-    hits.truncate(limit);
-    hits
+    let cmp = |(ia, a): &(usize, Hit<'_>), (ib, b): &(usize, Hit<'_>)| {
+        b.score.cmp(&a.score).then_with(|| b.session.updated_at.cmp(&a.session.updated_at)).then_with(|| ia.cmp(ib))
+    };
+    if hits.len() > limit {
+        hits.select_nth_unstable_by(limit, cmp);
+        hits.truncate(limit);
+    }
+    hits.sort_unstable_by(cmp);
+    hits.into_iter().map(|(_, hit)| hit).collect()
+}
+
+fn simple_text(text: &str) -> bool {
+    text.chars().all(|c| c.is_ascii() || matches!(c, '…' | '\u{4e00}'..='\u{9fff}'))
+}
+
+fn ascii_subsequence(mut hay: &[u8], needle: &[u8]) -> bool {
+    for &byte in needle {
+        let Some(i) = memchr::memchr2(byte.to_ascii_lowercase(), byte.to_ascii_uppercase(), hay) else {
+            return false;
+        };
+        hay = &hay[i + 1..];
+    }
+    true
 }
 
 fn haystack(s: &Session, out: &mut String) {
@@ -349,5 +400,65 @@ mod tests {
     fn limit_applies() {
         let c = corpus();
         assert_eq!(search(&c, &Query::default(), 2).len(), 2);
+    }
+
+    #[test]
+    fn top_k_matches_full_stable_nucleo_rank() {
+        let mut c = Vec::new();
+        for i in (0..240).rev() {
+            let title = [
+                "café refactor",
+                "中文…ABC",
+                "a\u{301}bc 🧑‍💻",
+                "x\r\ny",
+                "key KeY",
+                "工具调用 av",
+                "foo bar",
+                "abc#0",
+                "a…b",
+            ][i % 9];
+            c.push(s("omp", &i.to_string(), title, "/w/dir", Status::Idle, (i % 3) as i64));
+        }
+        for q in [
+            "abc",
+            "ABC",
+            "cafe",
+            "key",
+            "ab",
+            "工具",
+            "x y",
+            "!foo abc",
+            "^foo",
+            "'foo",
+            "foo\\ bar",
+            "…",
+            "abc#0",
+            "om dir",
+            "dir$",
+            "av",
+            "KeY",
+        ] {
+            let pattern = Pattern::parse(q, CaseMatching::Smart, Normalization::Smart);
+            let mut matcher = Matcher::new(Config::DEFAULT);
+            let mut hay = String::new();
+            let mut buf = vec![];
+            let mut expected: Vec<_> = c
+                .iter()
+                .filter_map(|session| {
+                    haystack(session, &mut hay);
+                    pattern
+                        .score(Utf32Str::new(&hay, &mut buf), &mut matcher)
+                        .map(|score| (session.key.as_str(), score, session.updated_at))
+                })
+                .collect();
+            expected.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+            for limit in [0, 1, 3, 23, 240, usize::MAX] {
+                let got = search(&c, &Query::parse(q, NOW), limit)
+                    .into_iter()
+                    .map(|x| (x.session.key.as_str(), x.score, x.session.updated_at))
+                    .collect::<Vec<_>>();
+                assert_eq!(got, expected[..limit.min(expected.len())], "{q} limit={limit}");
+            }
+        }
     }
 }
