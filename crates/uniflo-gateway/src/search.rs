@@ -2,8 +2,7 @@
 //! window a hit jumps to).
 
 use crate::cache::{CacheKey, CachedBody, NS_SEARCH, query_has_relative_time};
-use crate::{ApiError, AppState, with_seq};
-use axum::body::Bytes;
+use crate::{ApiError, AppState, encode_events, with_seq};
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -57,16 +56,12 @@ pub(crate) async fn search(State(s): State<AppState>, Query(p): Query<SearchQuer
         .flights
         .run(flight_key, move || async move {
             let _permit = permits.acquire_owned().await.ok();
-            let out = match tokio::task::spawn_blocking(move || fts.search(&params)).await {
-                Ok(Ok(r)) => CachedBody::json(&r),
+            match tokio::task::spawn_blocking(move || fts.search(&params)).await {
+                Ok(Ok(r)) => search_body(&cache, cache_key, cacheable, &r),
                 Ok(Err(SearchError::Query(m))) => Err((StatusCode::BAD_REQUEST, m)),
                 Ok(Err(e)) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
                 Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
-            };
-            if cacheable && let Ok(ref body) = out {
-                cache.insert(cache_key, body.clone());
             }
-            out
         })
         .await;
     match res {
@@ -93,28 +88,14 @@ pub(crate) async fn around(
             let _permit = permits.acquire_owned().await.ok();
             let (k, i) = (key.clone(), id.clone());
             let page = tokio::task::spawn_blocking(move || {
-                let Some(w) = engine.around(&k, &i, limit)? else { return anyhow::Ok(None) };
+                let Some(mut w) = engine.around(&k, &i, limit)? else { return anyhow::Ok(None) };
                 let first = w.events.first().and_then(|ev| ev.pos);
                 let more = match first {
                     Some(0) | None => false,
                     Some(pos) => !engine.history(&k, &HistoryQuery { before: Some(pos), limit: 1 })?.is_empty(),
                 };
-                let mut evs = w.events;
-                for e in &mut evs {
-                    e.truncate_text(max_text);
-                }
                 let next_before = first.filter(|_| more);
-                if ndjson {
-                    anyhow::Ok(Some(CachedBody::ndjson(evs)))
-                } else {
-                    let body = serde_json::to_vec(&serde_json::json!({
-                        "session": k,
-                        "around": i,
-                        "events": evs,
-                        "next_before": next_before,
-                    }))?;
-                    anyhow::Ok(Some(CachedBody { content_type: "application/json", body: Bytes::from(body) }))
-                }
+                encode_events(&k, Some(&i), &mut w.events, next_before, max_text, ndjson).map(Some)
             })
             .await;
             match page {
@@ -128,5 +109,52 @@ pub(crate) async fn around(
     match res {
         Ok(body) => with_seq(&s.engine, body.into_response()),
         Err((code, msg)) => ApiError(code, msg).into_response(),
+    }
+}
+
+fn search_body(
+    cache: &crate::cache::ResponseCache,
+    key: CacheKey,
+    cacheable: bool,
+    result: &uniflo_schema::search::SearchResponse,
+) -> crate::cache::FlightResult {
+    let body = CachedBody::json(result)?;
+    // A retry may complete without any new index commit. Never pin a
+    // timeout-limited result or in-progress snapshot to that generation.
+    if cacheable && !result.partial && !result.indexing {
+        cache.insert(key, body.clone());
+    }
+    Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uniflo_schema::search::{SearchOrder, SearchResponse};
+
+    #[test]
+    fn transient_results_do_not_poison_retries_in_the_same_generation() {
+        let cache = crate::cache::ResponseCache::default();
+        let key = CacheKey { ns: NS_SEARCH, gen_tag: (1, 2, 0), key: "ok".into() };
+        for (partial, indexing, cacheable) in
+            [(true, false, true), (false, true, true), (false, false, false), (false, false, true)]
+        {
+            let result = SearchResponse {
+                q: "ok".into(),
+                filter: None,
+                order: SearchOrder::Recent,
+                total: 0,
+                offset: 0,
+                limit: 20,
+                indexing,
+                progress: Default::default(),
+                results: vec![],
+                partial,
+                scanned_until: None,
+            };
+            let body = search_body(&cache, key.clone(), cacheable, &result).unwrap();
+            assert_eq!(serde_json::from_slice::<SearchResponse>(&body.body).unwrap(), result);
+            assert_eq!(cache.get(&key).is_some(), cacheable && !(partial || indexing));
+        }
     }
 }

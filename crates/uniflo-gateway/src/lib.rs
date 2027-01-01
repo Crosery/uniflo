@@ -41,13 +41,14 @@ pub mod write;
 
 pub use guard::GuardOptions;
 
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::{Path, Query, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use bytes::Bytes;
 use cache::{
     CacheKey, CachedBody, NS_EVENTS, NS_SESSIONS, NS_SESSIONS_PARENT, ResponseCache, Singleflight,
     query_has_relative_time,
@@ -173,9 +174,7 @@ impl IntoResponse for ApiError {
 }
 
 fn with_seq(engine: &Engine, mut resp: Response) -> Response {
-    if let Ok(v) = HeaderValue::from_str(&engine.seq().to_string()) {
-        resp.headers_mut().insert("x-uniflo-seq", v);
-    }
+    resp.headers_mut().insert("x-uniflo-seq", HeaderValue::from(engine.seq()));
     resp
 }
 
@@ -241,50 +240,56 @@ struct ListParams {
 }
 
 async fn sessions(State(s): State<AppState>, Query(p): Query<ListParams>) -> Response {
+    use std::borrow::Cow;
+
     let q_part = p.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
     let parent_part = p.parent.as_deref().map(str::trim).filter(|parent| !parent.is_empty());
     let q_raw = match (q_part, parent_part) {
-        (Some(q), Some(parent)) => format!("{q} parent:{parent}"),
-        (Some(q), None) => q.to_owned(),
-        (None, Some(parent)) => format!("parent:{parent}"),
-        (None, None) => String::new(),
+        (Some(q), Some(parent)) => Cow::Owned(format!("{q} parent:{parent}")),
+        (Some(q), None) => Cow::Borrowed(q),
+        (None, Some(parent)) => Cow::Owned(format!("parent:{parent}")),
+        (None, None) => Cow::Borrowed(""),
     };
     let limit = p.limit.unwrap_or(100).min(100_000);
     let ndjson = p.format.as_deref() == Some("ndjson");
     let cacheable = !query_has_relative_time(&q_raw);
-    let key_suffix = format!("{q_raw}\0{limit}\0{ndjson}");
+    let mut cache_key =
+        CacheKey { ns: NS_SESSIONS, gen_tag: (s.engine.state_gen(), 0, 0), key: format!("{q_raw}\0{limit}\0{ndjson}") };
+    // Only non-parent queries are stored in the global namespace. A hit needs
+    // neither a clock read nor a parsed query, even for a fuzzy expression.
+    if cacheable
+        && parent_part.is_none()
+        && let Some(hit) = s.cache.get(&cache_key)
+    {
+        return with_seq(&s.engine, hit.into_response());
+    }
     let q = SearchQuery::parse(&q_raw, now_ms());
     let parent_key = q.filters.iter().find_map(|f| match f {
-        Filter::Parent(k) => Some(k.clone()),
+        Filter::Parent(k) => Some(k.as_str()),
         _ => None,
     });
     if let Some(parent_key) = parent_key {
+        cache_key.ns = NS_SESSIONS_PARENT;
         if cacheable {
-            let rev = s.engine.parent_rev(&parent_key);
-            let fast_key = CacheKey { ns: NS_SESSIONS_PARENT, gen_tag: (rev, 0, 0), key: key_suffix.clone() };
-            if let Some(hit) = s.cache.get(&fast_key) {
+            cache_key.gen_tag.0 = s.engine.parent_rev(parent_key);
+            if let Some(hit) = s.cache.get(&cache_key) {
                 return with_seq(&s.engine, hit.into_response());
             }
         }
-        let (rev, kids) = s.engine.children_for_parent(&parent_key);
-        let cache_key = CacheKey { ns: NS_SESSIONS_PARENT, gen_tag: (rev, 0, 0), key: key_suffix.clone() };
+        let (rev, kids) = s.engine.children_for_parent(parent_key);
+        cache_key.gen_tag.0 = rev;
         if cacheable && let Some(hit) = s.cache.get(&cache_key) {
             return with_seq(&s.engine, hit.into_response());
         }
         let has_text = !q.text.is_empty();
         let offload = (has_text && kids.len() > INLINE_PARENT_FUZZY_CAP) || kids.len() > INLINE_LIST_LIMIT;
-        let flight_key = format!("psess:{parent_key}:{rev}:{key_suffix}");
+        let flight_key = format!("psess:{parent_key}:{rev}:{}", cache_key.key);
         let cache = s.cache.clone();
-        let cache_key_save = cache_key.clone();
         let permits = s.cpu_permits.clone();
         let res = s
             .flights
             .run(flight_key, move || async move {
-                let compute = move || {
-                    let hits = search_refs(&kids, &q, limit);
-                    let list: Vec<_> = hits.iter().map(|h| h.session).collect();
-                    if ndjson { Ok(CachedBody::ndjson(list)) } else { CachedBody::json(&list) }
-                };
+                let compute = move || session_list_body(&kids, &q, limit, ndjson);
                 let out = if offload {
                     let _permit = permits.acquire_owned().await.ok();
                     match tokio::task::spawn_blocking(compute).await {
@@ -295,7 +300,7 @@ async fn sessions(State(s): State<AppState>, Query(p): Query<ListParams>) -> Res
                     compute()
                 };
                 if cacheable && let Ok(ref body) = out {
-                    cache.insert(cache_key_save, body.clone());
+                    cache.insert(cache_key, body.clone());
                 }
                 out
             })
@@ -305,31 +310,20 @@ async fn sessions(State(s): State<AppState>, Query(p): Query<ListParams>) -> Res
             Err((code, msg)) => ApiError(code, msg).into_response(),
         };
     }
-    if cacheable {
-        let fast_key = CacheKey { ns: NS_SESSIONS, gen_tag: (s.engine.state_gen(), 0, 0), key: key_suffix.clone() };
-        if let Some(hit) = s.cache.get(&fast_key) {
-            return with_seq(&s.engine, hit.into_response());
-        }
-    }
     let snap = s.engine.sessions_snapshot_async().await;
-    let cache_key = CacheKey { ns: NS_SESSIONS, gen_tag: (snap.generation, 0, 0), key: key_suffix.clone() };
+    cache_key.gen_tag.0 = snap.generation;
     if cacheable && let Some(hit) = s.cache.get(&cache_key) {
         return with_seq(&s.engine, hit.into_response());
     }
     let has_text = !q.text.is_empty();
     let offload = has_text || limit > INLINE_LIST_LIMIT || snap.sorted.len() > INLINE_LIST_LIMIT;
-    let flight_key = format!("sess:{}:{key_suffix}", snap.generation);
+    let flight_key = format!("sess:{}:{}", snap.generation, cache_key.key);
     let cache = s.cache.clone();
-    let cache_key_save = cache_key.clone();
     let permits = s.cpu_permits.clone();
     let res = s
         .flights
         .run(flight_key, move || async move {
-            let compute = move || {
-                let hits = search_refs(&snap.sorted, &q, limit);
-                let list: Vec<_> = hits.iter().map(|h| h.session).collect();
-                if ndjson { Ok(CachedBody::ndjson(list)) } else { CachedBody::json(&list) }
-            };
+            let compute = move || session_list_body(&snap.sorted, &q, limit, ndjson);
             let out = if offload {
                 let _permit = permits.acquire_owned().await.ok();
                 match tokio::task::spawn_blocking(compute).await {
@@ -340,7 +334,7 @@ async fn sessions(State(s): State<AppState>, Query(p): Query<ListParams>) -> Res
                 compute()
             };
             if cacheable && let Ok(ref body) = out {
-                cache.insert(cache_key_save, body.clone());
+                cache.insert(cache_key, body.clone());
             }
             out
         })
@@ -351,9 +345,49 @@ async fn sessions(State(s): State<AppState>, Query(p): Query<ListParams>) -> Res
     }
 }
 
+fn session_list_body(
+    rows: &[Arc<uniflo_schema::Session>],
+    q: &SearchQuery,
+    limit: usize,
+    ndjson: bool,
+) -> cache::FlightResult {
+    fn encode<'a>(items: impl Iterator<Item = &'a uniflo_schema::Session>, ndjson: bool) -> cache::FlightResult {
+        use serde::Serializer;
+
+        if ndjson {
+            return Ok(CachedBody::ndjson(items));
+        }
+        let mut out = Vec::with_capacity(512);
+        serde_json::Serializer::new(&mut out)
+            .collect_seq(items)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("serialize response: {e}")))?;
+        Ok(CachedBody { content_type: "application/json", body: Bytes::from(out) })
+    }
+
+    // Both snapshots and child indexes are already newest-first. Only fuzzy
+    // scoring needs to materialize hits before writing the response.
+    if q.text.is_empty() {
+        let rows = rows.iter().map(Arc::as_ref).filter(|s| q.filters.iter().all(|f| f.matches(s)));
+        encode(rows.take(limit), ndjson)
+    } else {
+        let hits = search_refs(rows, q, limit);
+        encode(hits.iter().map(|h| h.session), ndjson)
+    }
+}
+
+fn session_response(sess: &uniflo_schema::Session) -> Response {
+    // Reserve room for the metadata and preview; axum's default JSON buffer
+    // starts at 128 bytes, smaller than even a minimal session with a path.
+    let mut out = Vec::with_capacity(1024);
+    match serde_json::to_writer(&mut out, sess) {
+        Ok(()) => ([(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))], out).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
 async fn session(State(s): State<AppState>, Path(key): Path<String>) -> Response {
     match s.engine.session_arc(&key) {
-        Some(sess) => with_seq(&s.engine, Json(&*sess).into_response()),
+        Some(sess) => with_seq(&s.engine, session_response(&sess)),
         None => ApiError(StatusCode::NOT_FOUND, format!("unknown session {key}")).into_response(),
     }
 }
@@ -368,6 +402,82 @@ struct EventParams {
     around: Option<String>,
     max_text: Option<usize>,
     format: Option<String>,
+}
+
+/// Serialize directly to the wire; a serde_json::Value tree duplicates all
+/// event text and tool payloads on large history and around responses.
+#[derive(serde::Serialize)]
+struct EventPage<'a> {
+    session: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    around: Option<&'a str>,
+    events: &'a [uniflo_schema::Event],
+    next_before: Option<u64>,
+}
+
+impl EventPage<'_> {
+    fn write(&self, mut out: impl std::io::Write, ndjson: bool) -> anyhow::Result<()> {
+        if ndjson {
+            for e in self.events {
+                serde_json::to_writer(&mut out, e)?;
+                out.write_all(b"\n")?;
+            }
+        } else {
+            serde_json::to_writer(out, self)?;
+        }
+        Ok(())
+    }
+
+    fn bytes(&self, size: usize, ndjson: bool) -> anyhow::Result<Bytes> {
+        // An uncacheable snapshot must not leave a multi-MiB heap allocation
+        // behind after the last reader. An anonymous map needs no backing file.
+        if size > cache::MAX_BYTES / 2
+            && let Ok(mut map) = memmap2::MmapMut::map_anon(size + size / 16)
+        {
+            let capacity = map.len();
+            let mut dst = &mut map[..];
+            if self.write(&mut dst, ndjson).is_ok() {
+                let len = capacity - dst.len();
+                return Ok(Bytes::from_owner(map).slice(..len));
+            }
+        }
+        // If the map was unavailable or the estimate too small (e.g. lots
+        // of escaped control characters), encode the complete page normally.
+        let mut out = Vec::with_capacity(size);
+        self.write(&mut out, ndjson)?;
+        Ok(Bytes::from(out))
+    }
+}
+
+fn encode_events(
+    session: &str,
+    around: Option<&str>,
+    events: &mut [uniflo_schema::Event],
+    next_before: Option<u64>,
+    max_text: usize,
+    ndjson: bool,
+) -> anyhow::Result<CachedBody> {
+    use uniflo_schema::Body as EventBody;
+
+    // The unescaped text already lives in the page. Size the output for it
+    // once, rather than repeatedly growing and copying a multi-MiB buffer.
+    // Escapes and structured inputs may still require growing the buffer.
+    let mut size = 128;
+    for e in events.iter_mut() {
+        e.truncate_text(max_text);
+        size += e.id.len() + e.session.len() + 96;
+        size += match &e.body {
+            EventBody::UserMessage { text, .. }
+            | EventBody::AssistantMessage { text, .. }
+            | EventBody::Reasoning { text }
+            | EventBody::System { text, .. }
+            | EventBody::ToolResult { output: text, .. } => text.len(),
+            _ => 0,
+        };
+    }
+    let content_type = if ndjson { "application/x-ndjson" } else { "application/json" };
+    let body = EventPage { session, around, events, next_before }.bytes(size, ndjson)?;
+    Ok(CachedBody { content_type, body })
 }
 
 async fn events(State(s): State<AppState>, Path(key): Path<String>, Query(p): Query<EventParams>) -> Response {
@@ -398,34 +508,22 @@ async fn events(State(s): State<AppState>, Path(key): Path<String>, Query(p): Qu
     let engine = s.engine.clone();
     let permits = s.io_permits.clone();
     let cache = s.cache.clone();
-    let cache_key_save = cache_key.clone();
+
     let res = s
         .flights
         .run(flight_key, move || async move {
             let _permit = permits.acquire_owned().await.ok();
-            let k = key.clone();
+            let k = key;
             let page = tokio::task::spawn_blocking(move || {
                 let (mut evs, next_before) =
                     if oldest { (engine.oldest(&k, limit)?, None) } else { engine.history_page(&k, &q)? };
-                for e in &mut evs {
-                    e.truncate_text(max);
-                }
-                if ndjson {
-                    anyhow::Ok(CachedBody::ndjson(evs))
-                } else {
-                    let body = serde_json::to_vec(&serde_json::json!({
-                        "session": k,
-                        "events": evs,
-                        "next_before": next_before,
-                    }))?;
-                    anyhow::Ok(CachedBody { content_type: "application/json", body: Bytes::from(body) })
-                }
+                encode_events(&k, None, &mut evs, next_before, max, ndjson)
             })
             .await;
             match page {
                 Ok(Ok(body)) => {
                     if !oldest {
-                        cache.insert(cache_key_save, body.clone());
+                        cache.insert(cache_key, body.clone());
                     }
                     Ok(body)
                 }
@@ -495,4 +593,96 @@ async fn ws(State(s): State<AppState>, Query(p): Query<stream::StreamParams>, up
 /// Hello envelope helper for clients that render a snapshot first.
 pub fn hello(engine: &Engine) -> Envelope {
     engine.hello()
+}
+
+#[cfg(test)]
+mod session_response_tests {
+    use super::*;
+
+    fn rows() -> Vec<Arc<uniflo_schema::Session>> {
+        ["alpha", "beta", "alphabet"]
+            .into_iter()
+            .map(|id| {
+                Arc::new(
+                    serde_json::from_value(serde_json::json!({
+                        "key": format!("test:{id}"), "id": id, "harness": "test", "source": "synthetic",
+                        "title": id, "preview": "换行\n与引号\"", "parent": "test:root",
+                        "status": "idle", "status_since": 10, "updated_at": 20
+                    }))
+                    .unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn oversized_pages_share_exact_bytes_and_escape_overflow_retries_from_zero() {
+        use uniflo_schema::{Body, Event};
+
+        let mut event = Event {
+            id: "a".into(),
+            session: "test:row".into(),
+            ts: 42,
+            pos: Some(1),
+            partial: false,
+            truncated: false,
+            body: Body::Reasoning { text: "line\n中文".into() },
+        };
+        // The second text expands beyond the reserved space when JSON escaped.
+        let estimate = cache::MAX_BYTES / 2 + 1;
+        for text in ["正文".repeat(32), "\n".repeat(estimate * 3 / 5)] {
+            event.body = Body::Reasoning { text };
+            let page = EventPage {
+                session: &event.session,
+                around: Some(&event.id),
+                events: std::slice::from_ref(&event),
+                next_before: Some(1),
+            };
+            for ndjson in [false, true] {
+                let mut expected = if ndjson { serde_json::to_vec(&event) } else { serde_json::to_vec(&page) }.unwrap();
+                if ndjson {
+                    expected.push(b'\n');
+                }
+                let data = page.bytes(estimate, ndjson).unwrap();
+                let peer = data.clone();
+                drop(data);
+                assert_eq!(peer.len(), expected.len());
+                assert!(peer == expected);
+            }
+        }
+    }
+
+    #[test]
+    fn session_lists_match_ranked_results_byte_for_byte() {
+        let rows = rows();
+        for query in ["", "parent:test:root !id:b", "s:work", "alpha", "parent:test:root beta"] {
+            let q = SearchQuery::parse(query, 100);
+            for limit in [0, 1, 10] {
+                let hits = search_refs(&rows, &q, limit);
+                let list: Vec<_> = hits.iter().map(|h| h.session).collect();
+                for ndjson in [false, true] {
+                    let expected = if ndjson { CachedBody::ndjson(&list) } else { CachedBody::json(&list).unwrap() };
+                    let actual = session_list_body(&rows, &q, limit, ndjson).unwrap();
+                    assert_eq!(actual.content_type, expected.content_type);
+                    assert_eq!(actual.body, expected.body);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_detail_matches_axum_json() {
+        let mut rows = rows();
+        Arc::make_mut(&mut rows[0]).preview = Some("测试\n".repeat(2048));
+        for row in rows {
+            let actual = session_response(&row);
+            let expected = Json(&*row).into_response();
+            assert_eq!(actual.status(), expected.status());
+            assert_eq!(actual.headers(), expected.headers());
+            assert_eq!(
+                axum::body::to_bytes(actual.into_body(), usize::MAX).await.unwrap(),
+                axum::body::to_bytes(expected.into_body(), usize::MAX).await.unwrap()
+            );
+        }
+    }
 }

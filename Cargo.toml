@@ -18,6 +18,7 @@ uniflo-adapters = { path = "crates/uniflo-adapters", version = "0.2.19", default
 uniflo-gateway = { path = "crates/uniflo-gateway", version = "0.2.19" }
 
 anyhow = "1"
+bytes = "1.10"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "alloc", "clock"] }
 clap = { version = "4", features = ["derive", "env"] }
@@ -26,6 +27,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 libc = "0.2"
 indexmap = "2"
 memchr = "2"
+memmap2 = "0.9"
 notify = "8"
 nucleo-matcher = "0.3"
 rusqlite = { version = "0.37", features = ["bundled"] }
