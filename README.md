@@ -8,7 +8,7 @@
 
 [开发者站](https://crosery.github.io/uniflo/) · [快速开始](#快速开始) · [网页控制台](docs/console.md) · [网关 API](docs/api.md) · [Rust SDK](docs/sdk.md) · [Agent 接入](docs/agents.md) · [llms.txt](https://crosery.github.io/uniflo/llms.txt)
 
-[0.2.19 发布说明](docs/releases/v0.2.19.md) 介绍大历史对话增量读取、网关读路径无阻塞与 Antigravity 大库点查提速等核心性能优化。
+[0.2.20 发布说明](docs/releases/v0.2.20.md) 介绍大历史读取、模糊检索、缓存内存优化、22 类事件兼容和网页链路导航修复。
 
 ![会话视图](docs/assets/demo.png)
 
