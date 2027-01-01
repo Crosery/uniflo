@@ -5,11 +5,16 @@
 //! Each assistant content block is its own line; lines of one API message share `message.id`.
 
 use crate::common::{ends_turn_reason, under_any};
+use serde::Deserialize;
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use uniflo_core::util::{home, json_arg, pid_alive, str_of, string_of, text_of, ts};
 use uniflo_core::{Cx, HarnessInfo, JsonlAdapter, LineDecoder, LiveSession, SourceId};
+use uniflo_core::{Record, decode_record};
 use uniflo_schema::{Body, Usage};
+use uniflo_schema::{Event, session_key};
 
 pub struct ClaudeFamily {
     pub info: HarnessInfo,
@@ -178,6 +183,60 @@ impl LineDecoder for ClaudeFamily {
         }
     }
 
+    fn independent_lines(&self) -> bool {
+        true
+    }
+
+    // This family has no cross-record state: content IDs come from uuid and
+    // usage/end IDs from message.id (falling back to uuid). Still scan to EOF:
+    // the final copy of any selected event can be arbitrarily far from its first.
+    fn read_oldest(&self, src: &Path, session_id: &str, limit: usize) -> anyhow::Result<Option<Vec<Event>>> {
+        let file = std::fs::File::open(src)?;
+        let size = file.metadata()?.len();
+        let mut input = BufReader::with_capacity(128 * 1024, file.take(size));
+        let key = session_key(self.info().id, session_id);
+        let mut line = Vec::new();
+        let mut selected = Vec::<Event>::new();
+        let mut by_id = HashMap::<String, usize>::new();
+        let mut roots = HashSet::new();
+        let mut offset = 0;
+        loop {
+            line.clear();
+            let n = input.read_until(b'\n', &mut line)?;
+            if n == 0 {
+                break;
+            }
+            let pos = offset;
+            offset += n as u64;
+            // Match read_all's acceptance of an unterminated final record.
+            if !line.ends_with(b"\n") && !line.starts_with(b"{") {
+                break;
+            }
+            let full = selected.len() >= limit.max(1);
+            if full && unrelated(&line, &roots) {
+                continue;
+            }
+            let Ok(value) = serde_json::from_slice(&line) else { continue };
+            for record in decode_record(self, &key, src, pos, &value, &mut ()).records {
+                let Record::Event(mut ev) = record else { continue };
+                if let Some(&i) = by_id.get(&ev.id) {
+                    ev.pos = selected[i].pos;
+                    selected[i] = ev;
+                } else if !full {
+                    // Keep the complete position group. A later record can also
+                    // produce the same ID with a different block or message shape.
+                    roots.insert(ev.id.clone());
+                    if let Some((root, _)) = ev.id.rsplit_once(['#', ':']) {
+                        roots.insert(root.to_owned());
+                    }
+                    by_id.insert(ev.id.clone(), selected.len());
+                    selected.push(ev);
+                }
+            }
+        }
+        Ok(Some(selected))
+    }
+
     fn live(&self) -> Option<Vec<LiveSession>> {
         let dir = self.live_dir.as_ref()?;
         let mut out = Vec::new();
@@ -209,6 +268,28 @@ impl LineDecoder for ClaudeFamily {
     fn live_roots(&self) -> Vec<PathBuf> {
         self.live_dir.iter().cloned().collect()
     }
+}
+
+// Let serde skip the content subtree without materialising it. A missing,
+// escaped, duplicate or unexpected field falls back to the regular decoder.
+// continued-in uses a position-derived ID, so it always takes the fallback.
+fn unrelated(line: &[u8], roots: &HashSet<String>) -> bool {
+    #[derive(Deserialize)]
+    struct Identity<'a> {
+        #[serde(rename = "type")]
+        ty: &'a str,
+        uuid: &'a str,
+        #[serde(borrow)]
+        message: Option<Message<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct Message<'a> {
+        id: Option<&'a str>,
+    }
+    let Ok(row) = serde_json::from_slice::<Identity<'_>>(line) else { return false };
+    matches!(row.ty, "user" | "assistant" | "system")
+        && !roots.contains(row.uuid)
+        && row.message.and_then(|m| m.id).is_none_or(|id| !roots.contains(id))
 }
 
 fn title(cx: &mut Cx<'_, ()>, rank: u8, t: Option<&str>) {
@@ -558,5 +639,56 @@ mod tests {
                 LiveSession { id: "shell-s".into(), pid: me, status: Some(Status::Idle) },
             ]
         );
+    }
+
+    #[test]
+    fn projected_oldest_matches_full_decode_for_irregular_ids_late_updates_and_partial_tail() {
+        use uniflo_core::{Adapter, HistoryQuery, jsonl::dedupe_events};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("case.jsonl");
+        let adapter = fam(dir.path());
+        let mut input = line(json!({"type":"user","uuid":"u#1","message":{"content":"original"}}));
+        input += &line(
+            json!({"type":"assistant","uuid":"a","message":{"id":"m:inner","content":[{"type":"text","text":"A"},{"type":"text","text":"B"}],"usage":{"input_tokens":1},"stop_reason":"end_turn"}}),
+        );
+        input += &line(json!({"type":"system","uuid":"s","subtype":"away_summary","content":"summary"}));
+        input += &line(json!({"type":"last-prompt"}));
+        input += "broken\n";
+        input += &line(json!({"type":"user","uuid":"far","message":{"content":"中文".repeat(90000)}}));
+        input += &line(
+            json!({"type":"assistant","uuid":"b","message":{"id":"m:inner","usage":{"input_tokens":999},"stop_reason":"stop_sequence"}}),
+        );
+        input += &line(json!({"type":"assistant","uuid":"a","message":{"content":[{"type":"text","text":"final"}]}}));
+        input += r#"{"type":"user","uuid":"u\u00231","message":{"content":"corrected"}}"#;
+        input += "\n{\"type\":\"user\",\"uuid\":\"partial";
+        std::fs::write(&path, input).unwrap();
+        let mut records = Vec::new();
+        adapter.read_all(&path, &[], &mut |_, row| records.push(row)).unwrap();
+        let expected = dedupe_events(records);
+        for limit in 1..=expected.len() + 1 {
+            let pos = expected[limit.min(expected.len()) - 1].pos;
+            let keep = expected.iter().take_while(|e| e.pos <= pos).count();
+            assert_eq!(Adapter::read_oldest(&adapter, &path, "case", limit).unwrap().unwrap(), expected[..keep]);
+        }
+        let (page, before) = adapter.history_page(&path, "case", &HistoryQuery { before: None, limit: 100 }).unwrap();
+        assert_eq!(page, expected);
+        assert_eq!(before, None);
+    }
+
+    #[test]
+    fn unterminated_tail_matches_the_forward_reader() {
+        use uniflo_core::{Adapter, jsonl::dedupe_events};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tail.jsonl");
+        let adapter = fam(dir.path());
+        for (leading, ending) in [(" ", ""), ("\t", ""), ("", ""), (" ", "\n"), ("", "\r\n")] {
+            let first = json!({"type":"user","uuid":"u","message":{"content":"before"}});
+            let update = json!({"type":"user","uuid":"u","message":{"content":"after"}});
+            std::fs::write(&path, format!("{first}\n{leading}{update}{ending}")).unwrap();
+            let mut records = Vec::new();
+            adapter.read_all(&path, &[], &mut |_, r| records.push(r)).unwrap();
+            let got = adapter.read_oldest(&path, "tail", 1).unwrap().unwrap();
+            assert_eq!(got, dedupe_events(records));
+        }
     }
 }

@@ -3,19 +3,22 @@
 
 use super::{Ledger, Phase, Prompt, SourceLedger, Step, UsageIndex};
 use crate::adapter::Cursor;
-use anyhow::Result;
-use serde::{Deserialize, Serialize};
+use anyhow::{Context, Result};
+use indexmap::IndexSet;
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
 use std::collections::HashMap;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct File {
     tag: String,
     sources: Vec<StoredSource>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct StoredSource {
     harness: String,
     path: PathBuf,
@@ -28,7 +31,7 @@ struct StoredSource {
 /// `[event, ts, turn, model, input, output, cache_read, cache_write, reasoning, reported]`
 type StoredStep = (String, i64, u32, u32, u64, u64, u64, u64, u64, Option<f64>);
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct StoredLedger {
     key: String,
     model: u32,
@@ -45,69 +48,124 @@ pub fn path_for(index_cache: &Path) -> PathBuf {
 }
 
 pub fn save(path: &Path, tag: &str, index: &UsageIndex) -> Result<()> {
-    save_sources(path, tag, index.sources())
+    save_sources(path, tag, || index.sources())
 }
 
 pub fn save_snapshot(path: &Path, tag: &str, snapshot: &[(PathBuf, Arc<SourceLedger>)]) -> Result<()> {
-    save_sources(path, tag, snapshot.iter().map(|(p, s)| (p, s.as_ref())))
+    save_sources(path, tag, || snapshot.iter().map(|(p, s)| (p, s.as_ref())))
 }
 
-fn save_sources<'a>(path: &Path, tag: &str, iter: impl Iterator<Item = (&'a PathBuf, &'a SourceLedger)>) -> Result<()> {
-    let mut sources = Vec::new();
-    for (p, s) in iter {
-        let (Phase::Ready, Some(cursor)) = (s.phase, &s.cursor) else { continue };
-        let mut models: Vec<String> = Vec::new();
-        let mut ids: HashMap<Arc<str>, u32> = HashMap::new();
-        let mut idx = |m: Option<&Arc<str>>| -> u32 {
-            let Some(m) = m else { return 0 };
-            *ids.entry(m.clone()).or_insert_with(|| {
-                models.push(m.to_string());
-                models.len() as u32
-            })
-        };
-        let mut sessions = Vec::new();
-        for (k, l) in &s.ledgers {
-            let model = idx(l.model.as_ref());
-            let steps = l
-                .steps
-                .iter()
-                .map(|x| {
-                    let m = idx(x.model.as_ref());
-                    (
-                        l.event_id(x).to_owned(),
-                        x.ts,
-                        x.turn,
-                        m,
-                        x.input,
-                        x.output,
-                        x.cache_read,
-                        x.cache_write,
-                        x.reasoning,
-                        x.reported,
-                    )
-                })
-                .collect();
-            sessions.push(StoredLedger {
-                key: k.clone(),
-                model,
+fn save_sources<'a, I>(path: &Path, tag: &str, sources: impl Fn() -> I) -> Result<()>
+where
+    I: Iterator<Item = (&'a PathBuf, &'a SourceLedger)>,
+{
+    crate::util::replace_file(path, |file| {
+        write_sources(&mut *file, tag, sources)?;
+        file.sync_all()
+    })
+    .with_context(|| format!("save {}", path.display()))
+}
+
+// Let serde drive each iterator lazily, without collecting its elements into an owned Vec.
+struct Seq<F>(F);
+
+impl<F, I> Serialize for Seq<F>
+where
+    F: Fn() -> I,
+    I: Iterator,
+    I::Item: Serialize,
+{
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq((self.0)())
+    }
+}
+
+fn write_sources<'a, I>(out: impl Write, tag: &str, sources: impl Fn() -> I) -> io::Result<()>
+where
+    I: Iterator<Item = (&'a PathBuf, &'a SourceLedger)>,
+{
+    #[derive(Serialize)]
+    struct Snapshot<'a, S> {
+        tag: &'a str,
+        sources: S,
+    }
+
+    let ready = Seq(|| {
+        sources().filter_map(|(path, source)| {
+            let (Phase::Ready, Some(cursor)) = (source.phase, &source.cursor) else { return None };
+            Some(SourceRef { path, source, cursor })
+        })
+    });
+    let mut writer = BufWriter::with_capacity(64 * 1024, out);
+    serde_json::to_writer(&mut writer, &Snapshot { tag, sources: ready })?;
+    writer.flush()
+}
+
+struct SourceRef<'a> {
+    path: &'a Path,
+    source: &'a SourceLedger,
+    cursor: &'a Cursor,
+}
+
+impl Serialize for SourceRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Session<'a, T, P, I> {
+            key: &'a str,
+            model: u32,
+            turn: u32,
+            open: bool,
+            steps: T,
+            prompts: P,
+            seen: I,
+        }
+
+        // v1 writes the dictionary before sessions, in first-use order (ledger model first).
+        // Only distinct borrowed model names for the current source need scratch space.
+        let mut models = IndexSet::new();
+        for ledger in self.source.ledgers.values() {
+            if let Some(name) = ledger.model.as_deref() {
+                models.insert(name);
+            }
+            for name in ledger.steps.iter().filter_map(|s| s.model.as_deref()) {
+                models.insert(name);
+            }
+        }
+        let idx = |m: Option<&str>| m.map_or(0, |name| (models.get_index_of(name).unwrap() + 1) as u32);
+        let sessions = Seq(|| {
+            self.source.ledgers.iter().map(|(key, l)| Session {
+                key,
+                model: idx(l.model.as_deref()),
                 turn: l.turn,
                 open: l.is_open(),
-                steps,
-                prompts: l.prompts.iter().map(|p| (p.id, p.ts, p.turn)).collect(),
-                seen: l.seen_ids().collect(),
-            });
-        }
-        sources.push(StoredSource {
-            harness: s.harness.clone(),
-            path: p.clone(),
-            cursor: cursor.clone(),
-            models,
-            sessions,
+                steps: Seq(move || {
+                    l.steps.iter().map(move |x| {
+                        (
+                            l.event_id(x),
+                            x.ts,
+                            x.turn,
+                            idx(x.model.as_deref()),
+                            x.input,
+                            x.output,
+                            x.cache_read,
+                            x.cache_write,
+                            x.reasoning,
+                            x.reported,
+                        )
+                    })
+                }),
+                prompts: Seq(move || l.prompts.iter().map(|p| (p.id, p.ts, p.turn))),
+                seen: Seq(move || l.seen_ids()),
+            })
         });
+        let mut s = serializer.serialize_struct("StoredSource", 5)?;
+        s.serialize_field("harness", &self.source.harness)?;
+        s.serialize_field("path", self.path)?;
+        s.serialize_field("cursor", self.cursor)?;
+        s.serialize_field("models", &Seq(|| models.iter()))?;
+        s.serialize_field("sessions", &sessions)?;
+        s.end()
     }
-    let file = File { tag: tag.to_owned(), sources };
-    crate::pricing::sync::write_atomic(path, &serde_json::to_vec(&file)?)?;
-    Ok(())
 }
 
 /// A restored source: harness id, ledger cursor, ledgers by session key.
@@ -174,6 +232,94 @@ mod tests {
     use crate::adapter::Record;
     use crate::pricing::Pricing;
     use uniflo_schema::{Body, Event, Usage};
+
+    #[test]
+    fn large_snapshot_writes_before_visiting_the_next_source_and_propagates_io_errors() {
+        use std::cell::Cell;
+
+        struct Sink {
+            written: usize,
+        }
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                assert!(buf.len() <= 64 * 1024, "short rows must be streamed in bounded chunks");
+                if self.written >= 64 * 1024 {
+                    return Err(io::Error::other("write failed"));
+                }
+                self.written += buf.len();
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("flush failed"))
+            }
+        }
+
+        let mut ix = UsageIndex::default();
+        let mut sink = Sink { written: 0 };
+        let err = write_sources(&mut sink, "v1", || ix.sources()).unwrap_err();
+        assert_eq!(err.to_string(), "flush failed");
+
+        let l =
+            Ledger::restore(vec![], String::new(), vec![Prompt { id: 1, ts: 2, turn: 3 }; 32_768], [], None, 3, false);
+        install(&mut ix, "a".into(), 0, "t".into(), Cursor::default(), HashMap::from([("t:1".into(), l)]));
+        install(&mut ix, "b".into(), 0, "t".into(), Cursor::default(), HashMap::new());
+        let visited = Cell::new(0);
+        let err =
+            write_sources(&mut sink, "v1", || ix.sources().inspect(|_| visited.set(visited.get() + 1))).unwrap_err();
+        assert_eq!(err.to_string(), "write failed");
+        assert_eq!(visited.get(), 1);
+    }
+
+    #[test]
+    fn snapshot_matches_v1_bytes_and_restores_the_original_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage-v1.json");
+        // Old writer's field order, escaped IDs, 1-based model dictionary, and None as 0.
+        let bytes = concat!(
+            r#"{"tag":"v1","sources":[{"harness":"t","path":"a","cursor":{"offset":7,"size":9,"mtime_ms":-3,"state":{"x":1}},"#,
+            r#""models":["current","other"],"sessions":[{"key":"t:1","model":1,"turn":4,"open":true,"steps":["#,
+            r#"["一\"",-1,1,2,3,4,5,6,7,0.25],["b",2,2,0,9,0,0,0,0,null],["c",3,3,2,1,2,0,0,0,null]],"#,
+            r#""prompts":[[5,6,1]],"seen":[99]}]}]}"#,
+        );
+        std::fs::write(&path, bytes).unwrap();
+        let (harness, cursor, ledgers) = load(&path, "v1").remove(Path::new("a")).unwrap();
+        let mut ix = UsageIndex::default();
+        install(&mut ix, "a".into(), 0, harness, cursor, ledgers);
+        let mut queued = SourceLedger::queued(0, "t".into());
+        queued.cursor = Some(Cursor::default());
+        ix.put_source("queued".into(), queued);
+        ix.put_source("missing".into(), SourceLedger::queued(0, "t".into()));
+        ix.set_phase(Path::new("missing"), Phase::Ready);
+        let snapshot = ix.source_snapshot();
+        ix.set_cursor(Path::new("a"), Cursor::default());
+        std::fs::write(&path, "old").unwrap();
+        save_snapshot(&path, "v1", &snapshot).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        let loaded = load(&path, "v1");
+        let ledger = &loaded[Path::new("a")].2["t:1"];
+        let original = &snapshot[0].1.ledgers["t:1"];
+        assert_eq!(ledger.steps, original.steps);
+        assert_eq!(ledger.prompts, original.prompts);
+        assert_eq!(ledger.event_id(&ledger.steps[0]), "一\"");
+        assert!(ledger.is_open());
+        assert_eq!(ledger.seen_ids().collect::<Vec<_>>(), [99]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serialization_failure_preserves_previous_cache() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage-v1.json");
+        save(&path, "old", &UsageIndex::default()).unwrap();
+        let mut ix = UsageIndex::default();
+        let invalid = std::ffi::OsStr::from_bytes(b"bad\xff");
+        install(&mut ix, invalid.into(), 0, "t".into(), Cursor::default(), HashMap::new());
+        assert!(save(&path, &"x".repeat(128 * 1024), &ix).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"tag":"old","sources":[]}"#);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn roundtrip_keeps_steps_prompts_and_dedupe() {

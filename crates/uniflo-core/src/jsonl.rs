@@ -62,6 +62,20 @@ pub trait LineDecoder: Send + Sync + 'static {
 
     fn decode(&self, record: &Value, cx: &mut Cx<'_, Self::State>);
 
+    /// Optional exact earliest page: include all events at the final position,
+    /// keeping first positions and the last content for each ID through EOF.
+    /// None uses the general full-scan implementation.
+    fn read_oldest(&self, _src: &Path, _session_id: &str, _limit: usize) -> Result<Option<Vec<Event>>> {
+        Ok(None)
+    }
+
+    /// Opt in only when every line decodes independently in file order,
+    /// without prepare_batch, finish, custom positions, or page boundaries.
+    /// History can then consume the reverse scan directly, without a second decode.
+    fn independent_lines(&self) -> bool {
+        false
+    }
+
     /// Optional zero-I/O event-count estimate for backward history paging.
     /// Return `Some(n)` to skip per-line probe decodes during backward scans; return `Some(0)`
     /// only for records that emit zero events even after [`LineDecoder::finish`]. Decoders that
@@ -360,6 +374,21 @@ impl<D: LineDecoder> JsonlAdapter<D> {
     /// Decode every complete line in `buf` (which starts at file offset `base`).
     /// Returns bytes consumed; an unterminated tail is consumed only if it is a full JSON value.
     fn decode_lines(&self, buf: &[u8], base: u64, at: At<'_>, state: &mut D::State, sink: &mut Sink, eof: bool) -> u64 {
+        self.decode_stream(buf, base, at, state, sink, eof, |_| {})
+    }
+
+    // Deliver complete batches without changing decoder finish/fragment boundaries.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_stream(
+        &self,
+        buf: &[u8],
+        base: u64,
+        at: At<'_>,
+        state: &mut D::State,
+        sink: &mut Sink,
+        eof: bool,
+        mut drain: impl FnMut(&mut Sink),
+    ) -> u64 {
         let mut start = 0usize;
         let mut batch: Vec<(u64, Value)> = Vec::new();
         for nl in memchr::memchr_iter(b'\n', buf) {
@@ -370,6 +399,7 @@ impl<D: LineDecoder> JsonlAdapter<D> {
                         batch.push((base + start as u64, v));
                         if batch.len() >= DECODE_PREFETCH_BATCH_LINES {
                             self.flush_decoded_batch(&mut batch, at, state, sink);
+                            drain(sink);
                         }
                     }
                     Err(_) => sink.bad += 1,
@@ -390,6 +420,7 @@ impl<D: LineDecoder> JsonlAdapter<D> {
         if start > 0 {
             self.finish(at, base + start as u64, state, sink, false);
         }
+        drain(sink);
         start as u64
     }
 
@@ -498,13 +529,40 @@ impl<D: LineDecoder> JsonlAdapter<D> {
         let size = f.metadata()?.len();
         let end = q.before.map_or(size, |b| b.min(size));
         let mut rev = RevLines::new(&mut f, end);
+        if self.decoder.independent_lines() {
+            let mut sink = Sink::default();
+            let mut records = Vec::new();
+            let mut more = false;
+            while let Some((pos, raw)) = rev.next_slice()? {
+                let Ok(value) = serde_json::from_slice(raw) else { continue };
+                self.decode_value(&value, At { src, key: &key }, pos, &mut D::State::default(), &mut sink);
+                sink.unknown.clear();
+                let mut events = sink.records.drain(..).rev().filter(|r| matches!(r, Record::Event(_)));
+                if records.len() >= limit {
+                    if events.next().is_some() {
+                        more = true;
+                        break;
+                    }
+                } else {
+                    records.extend(events);
+                    if !need_more && records.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            // Reverse both the scan and each line, preserving same-position order.
+            records.reverse();
+            let events = dedupe_events(records);
+            let cursor = events.first().and_then(|e| e.pos).filter(|_| more);
+            return Ok((events, cursor));
+        }
         // Newest first. Past `limit`, keep going back until the oldest line can start a page.
         // Parse each JSON line once and reuse the parsed Value for the forward decode pass.
         let mut lines: Vec<(u64, Option<Value>)> = Vec::new();
         let mut estimate = 0usize;
         let mut boundary_line: Option<(u64, Option<Value>)> = None;
-        while let Some((pos, raw)) = rev.next_line()? {
-            let trimmed = trim_line(&raw);
+        while let Some((pos, raw)) = rev.next_slice()? {
+            let trimmed = trim_line(raw);
             let parsed = if trimmed.is_empty() { None } else { serde_json::from_slice::<Value>(trimmed).ok() };
             if estimate >= limit {
                 let boundary = match (&parsed, lines.last().and_then(|(_, newer)| newer.as_ref())) {
@@ -572,8 +630,8 @@ impl<D: LineDecoder> JsonlAdapter<D> {
                             .any(|r| matches!(r, Record::Event(e) if e.pos.is_none_or(|ep| ep < first_pos)))
                     };
                     let mut more = line_has_older_event(b_pos, b_parsed.as_ref());
-                    while !more && let Some((p, raw)) = rev.next_line()? {
-                        let trimmed = trim_line(&raw);
+                    while !more && let Some((p, raw)) = rev.next_slice()? {
+                        let trimmed = trim_line(raw);
                         if trimmed.is_empty() {
                             continue;
                         }
@@ -691,6 +749,10 @@ impl<D: LineDecoder> Adapter for JsonlAdapter<D> {
         self.read_history(src, session_id, q, true)
     }
 
+    fn read_oldest(&self, src: &Path, session_id: &str, limit: usize) -> Result<Option<Vec<Event>>> {
+        self.decoder.read_oldest(src, session_id, limit)
+    }
+
     fn read_all(&self, src: &Path, _sessions: &[String], sink: &mut dyn FnMut(&str, Record)) -> Result<Cursor> {
         let md = std::fs::metadata(src).with_context(|| format!("stat {}", src.display()))?;
         let (size, mtime) = (md.len(), file_mtime_ms(&md));
@@ -718,10 +780,13 @@ impl<D: LineDecoder> Adapter for JsonlAdapter<D> {
             let buf = read_range(&mut f, offset, end)?;
             let eof = end >= size;
             let mut part = Sink::default();
-            let used = self.decode_lines(&buf, offset, At { src, key: &key }, &mut state, &mut part, eof);
-            for r in part.records {
-                sink(&sid.id, r);
-            }
+            let used = self.decode_stream(&buf, offset, At { src, key: &key }, &mut state, &mut part, eof, |batch| {
+                for r in batch.records.drain(..) {
+                    sink(&sid.id, r);
+                }
+                // read_all returns only records and a cursor, never diagnostics.
+                batch.unknown.clear();
+            });
             if used == 0 {
                 if eof {
                     break;
@@ -909,32 +974,38 @@ pub struct RevLines<'f> {
     f: &'f mut File,
     buf: Vec<u8>,
     buf_start: u64,
+    remaining: usize,
 }
 
 impl<'f> RevLines<'f> {
     pub fn new(f: &'f mut File, end: u64) -> Self {
-        Self { f, buf: Vec::new(), buf_start: end }
+        Self { f, buf: Vec::new(), buf_start: end, remaining: 0 }
     }
 
     pub fn next_line(&mut self) -> std::io::Result<Option<(u64, Vec<u8>)>> {
+        Ok(self.next_slice()?.map(|(pos, raw)| (pos, raw.to_vec())))
+    }
+
+    // The caller consumes the line before advancing, so a page need not allocate
+    // and copy every raw line. Defer truncation until the previous borrow ends.
+    fn next_slice(&mut self) -> std::io::Result<Option<(u64, &[u8])>> {
+        self.buf.truncate(self.remaining);
         loop {
             let body = match self.buf.last() {
                 Some(b'\n') => self.buf.len() - 1,
                 _ => self.buf.len(),
             };
             if let Some(i) = memchr::memrchr(b'\n', &self.buf[..body]) {
-                let line = self.buf[i + 1..body].to_vec();
                 let pos = self.buf_start + i as u64 + 1;
-                self.buf.truncate(i + 1);
-                return Ok(Some((pos, line)));
+                self.remaining = i + 1;
+                return Ok(Some((pos, &self.buf[i + 1..body])));
             }
             if self.buf_start == 0 {
                 if body == 0 {
                     return Ok(None);
                 }
-                let line = self.buf[..body].to_vec();
-                self.buf.clear();
-                return Ok(Some((0, line)));
+                self.remaining = 0;
+                return Ok(Some((0, &self.buf[..body])));
             }
             let chunk = REV_CHUNK.max(self.buf.len() as u64);
             let new_start = self.buf_start.saturating_sub(chunk);

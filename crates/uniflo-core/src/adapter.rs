@@ -128,6 +128,13 @@ pub trait Adapter: Send + Sync + 'static {
         Ok((evs, first.filter(|_| more)))
     }
 
+    /// Optional exact earliest page: include all events at the final position,
+    /// keeping first positions and the last content for each ID through EOF.
+    /// None uses the general full-scan implementation.
+    fn read_oldest(&self, _src: &Path, _session_id: &str, _limit: usize) -> Result<Option<Vec<Event>>> {
+        Ok(None)
+    }
+
     /// Every record of `src` from its very beginning, in source order, fed to `sink` with its
     /// native session id; returns a cursor [`Adapter::read`] continues from. For consumers
     /// that need complete history (the usage ledger), never the head+tail sample.
